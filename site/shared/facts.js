@@ -7,11 +7,11 @@ window.FACTS = {
   version: "0.1.0",
   macos: "macOS 15 or later",
   // Measured on a MacBook Air (M2, 16 GB): the installed app, the agent command inside it included.
-  appSize: "4.3 MiB",
-  // Idle with sample data and zero linked repos: CPU over 30 s starting a minute after launch,
+  appSize: "4.6 MiB",
+  // Idle with sample data, zero linked repos and device sync off: CPU over 30 s starting a minute after launch,
   // memory from `footprint` at the end of that interval.
-  idleCpu: "0.03%",
-  idleRam: "46 MB",
+  idleCpu: "0.07%",
+  idleRam: "47 MB",
   accounts: "0",
   repo: "https://github.com/igorsyrbu/openboard",
   // The release workflow attaches a copy without the version to every release, so this never changes.

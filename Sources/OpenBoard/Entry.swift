@@ -7,6 +7,16 @@ import OpenBoardCore
 @main
 enum Entry {
     static func main() {
+        #if TEST_TOOLS
+        if let role = ProcessInfo.processInfo.environment["APP_PEER_PROBE"] {
+            Task {
+                do { try await PeerProbe.run(role); exit(0) }
+                catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1) }
+            }
+            RunLoop.main.run()
+            return
+        }
+        #endif
         let name = CommandLine.arguments.first.map { URL(fileURLWithPath: $0).lastPathComponent }
         if name == "openboard" {
             exit(runCommandLine(arguments: Array(CommandLine.arguments.dropFirst())))

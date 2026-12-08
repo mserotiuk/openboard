@@ -68,6 +68,8 @@ extension TaskDraft {
 final class AppModel {
     let store: ProjectStore
     let storePath: String
+    var peerService: PeerService?
+    var peerStatus = PeerStatus()
     let defaults: UserDefaults
 
     private(set) var projects: [Project] = []

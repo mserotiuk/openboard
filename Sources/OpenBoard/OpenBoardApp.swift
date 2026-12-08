@@ -13,6 +13,7 @@ struct OpenBoardApp: App {
                 case .ready(let model):
                     ContentView(model: model)
                         .task { await model.watchGitHub() }
+                        .modifier(PeerLifecycle(model: model))
                         .runsTestTools(model)
                 case .failed(let message):
                     ContentUnavailableView(

@@ -58,3 +58,5 @@ Requests and responses use ordered, independently authenticated chunks of at mos
 ## Reproduce the checks
 
 From `core/`, run `cargo test`, `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. From the repository root on macOS, run `./build.sh`, `python3 tools/test-peer.py` and `tools/snap.sh`. The two-process probe uses temporary databases, the loopback override and a volatile credential vault. The Settings snapshots use fixture device names and a consumed pairing code.
+
+History identifies a pulled GitHub edit by its field transition and predecessor. If devices observe different parts of an upstream sequence while peer sync is paused (A→B on one device; B→A→B upstream, seen only as the final B on the other), History can show one A→B entry where two edits happened. Field values still converge; only the History count is affected.

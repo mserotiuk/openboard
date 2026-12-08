@@ -5,6 +5,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 mod projection;
+pub(crate) mod pull;
 mod schema;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -18,6 +19,8 @@ struct Cell {
     value: serde_json::Value,
     tick: i64,
     writer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation: Option<pull::Observation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,7 +68,7 @@ impl ProjectStore {
         let mut cells = Vec::new();
         {
             let mut query =
-                tx.prepare_cached("SELECT tbl,k,f,v,tick,writer FROM peer_cell WHERE seq>?1 ORDER BY seq")?;
+                tx.prepare_cached("SELECT tbl,k,f,v,tick,writer,observation FROM peer_cell WHERE seq>?1 ORDER BY seq")?;
             let mut rows = query.query([cursor])?;
             while let Some(row) = rows.next()? {
                 cells.push(Cell {
@@ -75,6 +78,11 @@ impl ProjectStore {
                     value: serde_json::from_str(&row.get::<_, String>(3)?).map_err(invalid)?,
                     tick: row.get(4)?,
                     writer: row.get(5)?,
+                    observation: row
+                        .get::<_, Option<String>>(6)?
+                        .map(|s| serde_json::from_str(&s))
+                        .transpose()
+                        .map_err(invalid)?,
                 });
             }
         }
@@ -101,11 +109,15 @@ impl ProjectStore {
             return Err(invalid("stores have the same device identity"));
         }
         let seen = cursor(&tx, &source)?;
+        if b.through <= seen {
+            return Ok(seen);
+        }
+        let mut conflicts = Vec::new();
         let mut changed = false;
         {
             let mut insert = tx.prepare_cached(
-                "INSERT OR REPLACE INTO peer_cell(tbl,k,f,v,tick,writer)
-                SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(SELECT 1 FROM peer_cell
+                "INSERT OR REPLACE INTO peer_cell(tbl,k,f,v,tick,writer,observation)
+                SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS(SELECT 1 FROM peer_cell
                 WHERE tbl=?1 AND k=?2 AND f=?3 AND (tick,writer)>=(?5,?6))",
             )?;
             for cell in b.cells {
@@ -123,13 +135,17 @@ impl ProjectStore {
                     return Err(invalid("invalid cell"));
                 }
                 let key = serde_json::to_string(&cell.key).map_err(invalid)?;
+                if let Some(conflict) = pull::conflict(&tx, &cell, &key)? {
+                    conflicts.push(conflict);
+                }
                 changed |= insert.execute(params![
                     cell.table,
                     key,
                     cell.field,
                     cell.value.to_string(),
                     cell.tick,
-                    cell.writer
+                    cell.writer,
+                    cell.observation.map(|o| serde_json::to_string(&o)).transpose().map_err(invalid)?
                 ])? > 0;
             }
         }
@@ -137,6 +153,9 @@ impl ProjectStore {
             tx.execute_batch("UPDATE peer_clock SET applying=1,tick=MAX(tick,(SELECT MAX(tick) FROM peer_cell));")?;
             projection::materialize(&tx)?;
             tx.execute_batch("UPDATE peer_clock SET applying=0;")?;
+        }
+        for conflict in conflicts {
+            conflict.record(&tx)?;
         }
         // Out-of-order packets can contribute winners, but cannot acknowledge a gap.
         let through = if b.from <= seen { seen.max(b.through) } else { seen };

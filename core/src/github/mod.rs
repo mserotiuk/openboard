@@ -16,6 +16,9 @@ use crate::store::ProjectStore;
 
 pub(crate) use state::{Export, export, import, migrate};
 
+// An ownerless import cannot authorize any installation to send an issue POST.
+pub(crate) const UNASSIGNED: &str = "00000000-0000-0000-0000-000000000000";
+
 /// A native client supplies authenticated HTTPS and pagination. The core owns
 /// mapping, creation authority, durable recovery and three-way merge.
 #[uniffi::export(callback_interface)]
@@ -190,7 +193,14 @@ impl ProjectStore {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = db::task(&transaction, &task_id)?;
         let old = state::binding(&transaction, &task_id)?;
+        if repo.is_some() {
+            transaction.execute(
+                "UPDATE task SET peer_owner=(SELECT device FROM peer_clock) WHERE id=?1 AND peer_owner=?2",
+                params![task_id, UNASSIGNED],
+            )?;
+        }
         if old.as_ref().map(|b| &b.repo) == repo.as_ref() {
+            transaction.commit()?;
             return Ok(old.map(|b| b.details()).unwrap_or_default());
         }
         if let Some(repo) = &repo {
@@ -407,18 +417,16 @@ impl ProjectStore {
         if state::task_for_issue(&transaction, link, issue.number)?.is_some() {
             return Ok(None);
         }
-        // A marked issue can arrive before peer sync delivers its originating task.
-        // Leave it discoverable via the unbound-number scan on the next pull.
-        if let Some(marker) = &issue.marker {
-            let Some(candidate) = bindings.iter().find(|b| b.task_id == *marker && b.number.is_none()) else {
-                return Ok(None);
-            };
-            let creator: bool = transaction.query_row(
-                "SELECT peer_owner=(SELECT device FROM peer_clock) FROM task WHERE id=?1",
-                [marker],
+        // A known pending task can be waiting for its creator's peer receipt.
+        if let Some(marker) = &issue.marker
+            && let Some(candidate) = bindings.iter().find(|b| b.task_id == *marker && b.number.is_none())
+        {
+            let expected_peer: bool = transaction.query_row(
+                "SELECT peer_owner NOT IN ((SELECT device FROM peer_clock),?2) FROM task WHERE id=?1",
+                params![marker, UNASSIGNED],
                 |r| r.get(0),
             )?;
-            if !candidate.attempted && !creator {
+            if !candidate.attempted && expected_peer {
                 return Ok(None);
             }
         }
@@ -446,8 +454,23 @@ impl ProjectStore {
             let start: i64 = transaction.query_row("SELECT COALESCE(MAX(seq),0) FROM peer_cell", [], |r| r.get(0))?;
             let observed = state::timestamp(&transaction, &issue.updated_at)?;
             let lane = lane_for(&transaction, &link.project_id, issue.fields.closed)?;
+            // The marker is the original UUID. Preserve it so a later peer batch
+            // joins this row. An occupied UUID belongs to a different binding.
+            let marker = issue.marker.as_ref().filter(|id| uuid::Uuid::parse_str(id).is_ok());
+            let free_marker = match marker {
+                Some(id)
+                    if !transaction.query_row("SELECT EXISTS(SELECT 1 FROM task WHERE id=?1)", [id], |r| {
+                        r.get::<_, bool>(0)
+                    })? =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            };
             let task = TaskItem {
-                id: remote_id(&link.project_id, "issue", &format!("{}#{}", link.repo, issue.number)),
+                id: free_marker.cloned().unwrap_or_else(|| {
+                    remote_id(&link.project_id, "issue", &format!("{}#{}", link.repo, issue.number))
+                }),
                 project_id: link.project_id.clone(),
                 lane_id: lane.id.clone(),
                 number: db::take_task_number(&transaction, &link.project_id)?,
@@ -491,6 +514,16 @@ impl ProjectStore {
             let tick = observed.saturating_mul(1000).max(1);
             transaction
                 .execute("UPDATE peer_cell SET tick=?1 WHERE seq>?2 AND tbl!='project'", params![tick, start])?;
+            if free_marker.is_some() {
+                super::transfer::set_import_owner(&transaction, &task.id, UNASSIGNED)?;
+                // GitHub cannot supply these board fields. Their placeholders
+                // must yield to the originating task even after a later issue edit.
+                transaction.execute(
+                    "UPDATE peer_cell SET tick=1,writer=?2 WHERE tbl='task' AND k=json_array(?1)
+                    AND f NOT IN ('title','notes','lane_id','status','module_id')",
+                    params![task.id, UNASSIGNED],
+                )?;
+            }
             transaction.execute("UPDATE peer_clock SET tick=MAX(tick,?1)", [tick])?;
             None
         };
@@ -530,7 +563,27 @@ impl ProjectStore {
                 continue;
             }
             if merged.fields != local {
-                apply_fields(&transaction, &task, &local, &merged.fields)?;
+                let at = state::timestamp(&transaction, &issue.updated_at)?;
+                crate::peer::pull::apply(&transaction, id, at, || {
+                    apply_fields(&transaction, &task, &local, &merged.fields)?;
+                    // Keep GitHub's own per-field clocks consistent with the peer feed.
+                    transaction.execute(
+                        "UPDATE github_task SET
+                    title_at=CASE WHEN ?2 THEN ?7 ELSE title_at END,notes_at=CASE WHEN ?3 THEN ?7 ELSE notes_at END,
+                    closed_at=CASE WHEN ?4 THEN ?7 ELSE closed_at END,labels_at=CASE WHEN ?5 THEN ?7 ELSE labels_at END,
+                    milestone_at=CASE WHEN ?6 THEN ?7 ELSE milestone_at END WHERE task_id=?1",
+                        params![
+                            id,
+                            local.title != merged.fields.title,
+                            local.notes != merged.fields.notes,
+                            local.closed != merged.fields.closed,
+                            local.labels != merged.fields.labels,
+                            local.milestone != merged.fields.milestone,
+                            at
+                        ],
+                    )?;
+                    Ok(())
+                })?;
                 result.pulled += 1;
             }
             for (field, loser, winner) in &merged.conflicts {
@@ -629,12 +682,17 @@ impl ProjectStore {
                 Ok(_) | Err(CoreError::NotFound { .. }) => return Ok(()),
                 Err(error) => return Err(error),
             };
-            let creator: bool = connection.query_row(
-                "SELECT peer_owner=(SELECT device FROM peer_clock) FROM task WHERE id=?1",
-                [&task.id],
-                |r| r.get(0),
-            )?;
-            if !creator {
+            let (owner, device): (String, String) =
+                connection.query_row("SELECT peer_owner,device FROM task,peer_clock WHERE id=?1", [&task.id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            if owner == UNASSIGNED {
+                return Err(CoreError::invalid(format!(
+                    "Select {} for this task on one device to publish the imported issue.",
+                    link.repo
+                )));
+            }
+            if owner != device {
                 return Ok(());
             }
             state::fields(&connection, &task)?

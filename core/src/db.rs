@@ -21,6 +21,7 @@ const MIGRATIONS: &[Migration] = &[
     add_task_archive,
     crate::github::migrate,
     crate::peer::migrate,
+    crate::peer::pull::migrate,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [

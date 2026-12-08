@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the macOS transport between two temporary stores. Requires ./build.sh."""
+"""Exercise the macOS transport between two temporary stores. Checks the default build and opts in to the test probe."""
 import os
 from pathlib import Path
 import subprocess
@@ -7,6 +7,12 @@ import tempfile
 import time
 
 app = Path.home() / "Applications/OpenBoard.app/Contents/MacOS/OpenBoard"
+build = Path(__file__).resolve().parents[1] / "build.sh"
+subprocess.run([build], check=True)
+if b"APP_PEER_PROBE" in app.read_bytes():
+    raise RuntimeError("The default binary contains the loopback probe entry point.")
+print("Default binary excludes the peer probe.", flush=True)
+subprocess.run([build, "--test-tools"], check=True)
 with tempfile.TemporaryDirectory(prefix="openboard-peer-", dir="/tmp") as work:
     def environment(role):
         return {**os.environ, "APP_STORE": f"{work}/{role}.sqlite", "APP_PEER_PROBE": role}

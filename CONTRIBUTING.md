@@ -16,7 +16,7 @@ no accounts or servers. Changes that keep it lean are the easiest to take.
 2. Rules and data changes go in the Rust core (`core/`), each with a test: `cd core && cargo test`.
 3. A new stored field needs a migration appended to `MIGRATIONS` in `core/src/db.rs`, so existing
    data keeps loading.
-4. UI changes: run `tools/snap.sh` and look at the light and dark screenshots in
+4. UI changes: build with `./build.sh --test-tools`, run `tools/snap.sh` and look at the light and dark screenshots in
    `/tmp/OpenBoard-shots/`.
 5. Every new action gets a menu item and a keyboard shortcut (`Sources/OpenBoard/AppCommands.swift`).
 

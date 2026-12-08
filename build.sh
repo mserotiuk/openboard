@@ -3,6 +3,7 @@
 # and installs ~/Applications/OpenBoard.app. Build output stays outside the repo.
 #
 # Usage: ./build.sh            release build, install
+#        ./build.sh --test-tools  include sample data, snapshots and the peer probe
 #        ./build.sh --debug    debug Swift build, install
 #        ./build.sh --open     install, then restart the app
 #        ./build.sh --dmg      install, then write dist/OpenBoard-<version>.dmg
@@ -51,12 +52,10 @@ copy_if_changed "$generated/OpenBoardCoreFFI.h" Sources/OpenBoardCoreFFI/include
 rm -rf "$generated"
 
 echo "swift app ($config)"
-# Shipped builds (--dmg) leave out the snapshot and stress runners and sample data; they build in
-# their own folder so switching doesn't rebuild everything.
-if [[ " $* " == *" --dmg "* ]]; then
-  swift_scratch="$scratch/ship"
-  test_tools=()
-else
+# Production and test-tool binaries have separate SwiftPM caches.
+swift_scratch="$scratch/ship"
+test_tools=()
+if [[ " $* " == *" --test-tools "* && " $* " != *" --dmg "* ]]; then
   swift_scratch="$scratch"
   test_tools=(-Xswiftc -DTEST_TOOLS)
 fi

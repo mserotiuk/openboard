@@ -60,6 +60,13 @@ enum PeerProbe {
                   PeerAddress.allowed("100.64.0.1"), PeerAddress.allowed("100.127.255.255") else {
                 throw PeerFailure.message("Address filter failed.")
             }
+            guard PeerAddress.listenerAddress("100.64.0.1", on: "utun3"),
+                  !PeerAddress.listenerAddress("100.64.0.1", on: "en0"),
+                  !PeerAddress.listenerAddress("100.64.0.1", on: "pdp_ip0"),
+                  !PeerAddress.listenerAddress("192.168.1.1", on: "utun3") else {
+                throw PeerFailure.message("Listener interface selection failed.")
+            }
+            print("Listener selected the tunnel and rejected carrier and Ethernet CGNAT addresses.")
             do {
                 try await service.connect(host: "127.0.0.1", peer: nil, code: PeerCrypto.code())
                 throw PeerFailure.message("Wrong code was accepted.")

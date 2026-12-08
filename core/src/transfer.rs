@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::db;
@@ -125,6 +125,25 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     validate(&file)?;
 
     let transaction = connection.transaction()?;
+    let mut owners = file.task_owners;
+    let task_ids: HashSet<_> = file.tasks.iter().map(|t| t.id.as_str()).collect();
+    if owners.iter().any(|(id, owner)| !task_ids.contains(id.as_str()) || uuid::Uuid::parse_str(owner).is_err()) {
+        return Err(CoreError::import("Invalid task owner in export."));
+    }
+    // Read before Replace removes the rows. A legacy file contains no grant of
+    // POST authority. Keep established ownership across both import modes.
+    for task in &file.tasks {
+        let known = transaction
+            .query_row("SELECT peer_owner FROM task WHERE id=?1", [&task.id], |r| r.get::<_, String>(0))
+            .optional()?;
+        if let Some(owner) = known {
+            if owner == github::UNASSIGNED {
+                owners.entry(task.id.clone()).or_insert(owner);
+            } else {
+                owners.insert(task.id.clone(), owner);
+            }
+        }
+    }
     if mode == ImportMode::Replace {
         transaction.execute_batch(
             "DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; DELETE FROM cycle; DELETE FROM module; \
@@ -205,13 +224,6 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
         let number = db::take_task_number(&transaction, &task.project_id)?;
         place_task(&transaction, task, number)?;
     }
-    let task_ids: HashSet<_> = file.tasks.iter().map(|t| t.id.as_str()).collect();
-    for (task, owner) in file.task_owners {
-        if uuid::Uuid::parse_str(&owner).is_err() || !task_ids.contains(task.as_str()) {
-            return Err(CoreError::import("Invalid task owner in export."));
-        }
-        transaction.execute("UPDATE task SET peer_owner=?2 WHERE id=?1", rusqlite::params![task, owner])?;
-    }
     let mut occurrences = BTreeMap::new();
     for event in file.history {
         let c = event.change;
@@ -246,9 +258,32 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
         }
     }
     github::import(&transaction, file.github)?;
+    for task in &file.tasks {
+        if let Some(owner) = owners.get(&task.id) {
+            set_import_owner(&transaction, &task.id, owner)?;
+        } else if transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM github_task WHERE task_id=?1 AND number IS NULL)",
+            [&task.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            set_import_owner(&transaction, &task.id, github::UNASSIGNED)?;
+        }
+    }
     transaction.commit()?;
 
     Ok(ImportSummary { projects: file.projects.len() as u32, tasks: file.tasks.len() as u32 })
+}
+
+pub(crate) fn set_import_owner(c: &Connection, id: &str, owner: &str) -> Result<(), CoreError> {
+    c.execute("UPDATE task SET peer_owner=?2 WHERE id=?1 AND peer_owner!=?2", params![id, owner])?;
+    if owner == github::UNASSIGNED {
+        // Every real ownership grant outranks an absent one, irrespective of import time.
+        c.execute(
+            "UPDATE peer_cell SET tick=1,writer=?2 WHERE tbl='task' AND k=json_array(?1) AND f='peer_owner'",
+            params![id, owner],
+        )?;
+    }
+    Ok(())
 }
 
 fn place_task(connection: &Connection, task: &TaskItem, number: i64) -> Result<(), CoreError> {

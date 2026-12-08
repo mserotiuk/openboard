@@ -16,6 +16,12 @@ nonisolated enum PeerAddress {
         return bytes[0] == 100 && (64...127).contains(bytes[1])
     }
 
+    static func listenerAddress(_ address: String, on interface: String) -> Bool {
+        let suffix = interface.dropFirst(4)
+        return interface.hasPrefix("utun") && !suffix.isEmpty &&
+            suffix.utf8.allSatisfy { (48...57).contains($0) } && allowed(address)
+    }
+
     static func local() throws -> String {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0 else { throw PeerFailure.message("Could not read the network interfaces.") }
@@ -29,7 +35,7 @@ nonisolated enum PeerAddress {
             guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &buffer, socklen_t(buffer.count), nil, 0,
                               NI_NUMERICHOST) == 0 else { continue }
             let value = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            if allowed(value) { return value }
+            if listenerAddress(value, on: String(cString: current.pointee.ifa_name)) { return value }
         }
         throw PeerFailure.message("Connect to Tailscale to start the listener.")
     }

@@ -608,3 +608,103 @@ fn replacing_from_a_pre_post_backup_cannot_issue_another_post() {
     sync(&a, &mut gh);
     assert_eq!(a.github_task(t.id).unwrap().number, Some(1));
 }
+
+#[test]
+fn older_github_pull_and_later_offline_edit_keep_the_winner_and_one_conflict() {
+    use crate::peer::tests::send;
+    for phone_first in [true, false] {
+        let (mac, p, mut gh) = setup();
+        let phone = ProjectStore::open(":memory:".into()).unwrap();
+        let repo = gh.repos.get_mut(FIRST).unwrap();
+        repo.add(remote_fields("Base"), None);
+        repo.issues.get_mut(&1).unwrap().updated_at = "2000-01-01T10:00:00Z".into();
+        sync(&mac, &mut gh);
+        send(&mac, &phone);
+        let remote = gh.repos.get_mut(FIRST).unwrap().issues.get_mut(&1).unwrap();
+        remote.fields.title = "GitHub edit".into();
+        remote.updated_at = "2000-01-01T10:01:00Z".into();
+        let mut task = mac.tasks(p.clone()).unwrap().remove(0);
+        let id = task.id.clone();
+        task.title = "Later Mac edit".into();
+        mac.update_task(task).unwrap();
+        let local_time = state::binding(&mac.connection(), &id).unwrap().unwrap().times.title;
+        // Pull the earlier edit after the Mac has written, even on a clock well ahead of it.
+        phone.connection().execute("UPDATE peer_clock SET tick=?1", [db::now_millis() * 1000 + 60_000_000]).unwrap();
+        sync(&phone, &mut gh);
+        assert_eq!(phone.tasks(p.clone()).unwrap()[0].title, "GitHub edit");
+        if phone_first {
+            send(&phone, &mac)
+        } else {
+            send(&mac, &phone)
+        }
+        send(&phone, &mac);
+        send(&mac, &phone);
+        send(&phone, &mac);
+        for s in [&mac, &phone] {
+            assert_eq!(s.tasks(p.clone()).unwrap()[0].title, "Later Mac edit");
+            assert_eq!(state::binding(&s.connection(), &id).unwrap().unwrap().times.title, local_time);
+            let h = s.task_history(id.clone()).unwrap();
+            let conflicts: Vec<_> = h.iter().filter(|c| c.field == "GitHub: title conflict").collect();
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!((&*conflicts[0].old_value, &*conflicts[0].new_value), ("GitHub edit", "Later Mac edit"));
+        }
+        sync(&phone, &mut gh);
+        assert_eq!(gh.repos[FIRST].issues[&1].fields.title, "Later Mac edit");
+    }
+}
+
+#[test]
+fn legacy_pending_import_requires_one_explicit_publisher() {
+    use crate::peer::tests::send;
+    let (source, p, mut gh) = setup();
+    let t = add_local(&source, &p, "Imported once");
+    let mut legacy: serde_json::Value = serde_json::from_str(&source.export_json().unwrap()).unwrap();
+    legacy["version"] = 10.into();
+    legacy.as_object_mut().unwrap().remove("task_owners");
+    let (a, b) = (ProjectStore::open(":memory:".into()).unwrap(), ProjectStore::open(":memory:".into()).unwrap());
+    for store in [&a, &b] {
+        store.import_json(legacy.to_string(), crate::ImportMode::Replace).unwrap();
+        store.sync_with(None, &mut gh).unwrap();
+    }
+    assert_eq!(gh.repos[FIRST].next_number, 0);
+    a.set_task_github_repo(t.id.clone(), Some(FIRST.into())).unwrap();
+    a.import_json(legacy.to_string(), crate::ImportMode::Replace).unwrap();
+    sync(&a, &mut gh);
+    let hidden = gh.repos.get_mut(FIRST).unwrap().issues.remove(&1).unwrap();
+    b.sync_with(None, &mut gh).unwrap();
+    send(&b, &a);
+    send(&a, &b);
+    gh.repos.get_mut(FIRST).unwrap().issues.insert(1, hidden);
+    sync(&b, &mut gh);
+    sync(&a, &mut gh);
+    assert_eq!(gh.repos[FIRST].next_number, 1);
+    for store in [&a, &b] {
+        assert_eq!(store.github_task(t.id.clone()).unwrap().number, Some(1));
+    }
+}
+
+#[test]
+fn fresh_link_imports_marked_issue_and_converges_with_its_source() {
+    use crate::peer::tests::send;
+    let (mac, p, mut gh) = setup();
+    let phone = ProjectStore::open(":memory:".into()).unwrap();
+    send(&mac, &phone);
+    let mut t = add_local(&mac, &p, "Already published");
+    t.priority = Priority::High;
+    mac.update_task(t.clone()).unwrap();
+    sync(&mac, &mut gh);
+    // The later upstream revision carries no information about board priority.
+    gh.repos.get_mut(FIRST).unwrap().issues.get_mut(&1).unwrap().updated_at = "2099-01-01T10:01:00Z".into();
+    sync(&phone, &mut gh);
+    assert_eq!(phone.tasks(p.clone()).unwrap().len(), 1);
+    assert_eq!(phone.github_task(t.id.clone()).unwrap().number, Some(1));
+    send(&phone, &mac);
+    send(&mac, &phone);
+    sync(&phone, &mut gh);
+    for store in [&mac, &phone] {
+        let tasks = store.tasks(p.clone()).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].priority, Priority::High);
+    }
+    assert_eq!(gh.repos[FIRST].next_number, 1);
+}

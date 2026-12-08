@@ -173,6 +173,11 @@ pub fn call(store: &Arc<ProjectStore>, method: &str, arguments: &Value) -> Value
 fn dispatch(store: &ProjectStore, method: &str, args: &Value) -> Result<Result<Value, CoreError>, String> {
     let a = Args(args);
     Ok(match method {
+        "peer_device_id" => to_json(store.peer_device_id()),
+        "peer_cursor" => to_json(store.peer_cursor(a.get("source")?)),
+        "peer_revision" => to_json(store.peer_revision()),
+        "peer_changes_since" => to_json(store.peer_changes_since(a.get("cursor")?)),
+        "peer_apply" => to_json(store.peer_apply(a.get("source")?, a.get("batch")?)),
         "projects" => to_json(store.projects(a.get("include_archived")?)),
         "create_project" => to_json(store.create_project(a.get("name")?)),
         "create_project_from" => to_json(store.create_project_from(a.get::<NewProject>("draft")?)),

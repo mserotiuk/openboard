@@ -12,6 +12,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Gh {
     path: Option<PathBuf>,
+    http: Option<Box<dyn GitHubHttp>>,
     catalog: BTreeMap<String, Catalog>,
 }
 
@@ -124,6 +125,10 @@ fn issue_body(notes: &str, marker: Option<&str>) -> String {
 }
 
 impl Gh {
+    pub(super) fn with_http(http: Box<dyn GitHubHttp>) -> Self {
+        Self { http: Some(http), ..Self::default() }
+    }
+
     fn call<T: DeserializeOwned>(
         &mut self,
         method: &str,
@@ -131,6 +136,14 @@ impl Gh {
         data: Option<&Value>,
         paginated: bool,
     ) -> Result<T, CoreError> {
+        if let Some(http) = &self.http {
+            let reply = http.request(method.into(), endpoint.into(), data.map(Value::to_string), paginated);
+            if !(200..300).contains(&reply.status) {
+                return Err(CoreError::invalid(format!("GitHub HTTP request failed (status {}).", reply.status)));
+            }
+            return serde_json::from_str(&reply.body)
+                .map_err(|e| CoreError::invalid(format!("Unexpected GitHub response: {e}")));
+        }
         let path = self.path.get_or_insert_with(resolve_gh);
         let mut command = Command::new(path);
         command
@@ -366,6 +379,12 @@ impl Transport for Gh {
             labels: event_time(labels)?,
             milestone: event_time(milestone)?,
         })
+    }
+
+    fn prepare_create(&mut self, repo: &str, fields: &Fields) -> Result<(), CoreError> {
+        self.labels(repo, &fields.labels)?;
+        self.milestone(repo, fields.milestone.as_ref())?;
+        Ok(())
     }
 
     fn create(&mut self, repo: &str, marker: &str, fields: &Fields) -> Result<Issue, CoreError> {

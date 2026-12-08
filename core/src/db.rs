@@ -20,6 +20,7 @@ const MIGRATIONS: &[Migration] = &[
     add_task_history,
     add_task_archive,
     crate::github::migrate,
+    crate::peer::migrate,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -282,7 +283,8 @@ fn add_task_history(conn: &Connection) -> Result<(), CoreError> {
 
 pub(crate) fn record_change(conn: &Connection, change: &TaskChange) -> Result<(), CoreError> {
     conn.prepare_cached(
-        "INSERT INTO task_change (task_id, at, field, old_value, new_value) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO task_change (event_id,task_id, at, field, old_value, new_value)
+         SELECT printf('%016x-%s',tick+1,device),?1,?2,?3,?4,?5 FROM peer_clock",
     )?
     .execute(params![change.task_id, change.at, change.field, change.old_value, change.new_value])?;
     Ok(())
@@ -291,7 +293,7 @@ pub(crate) fn record_change(conn: &Connection, change: &TaskChange) -> Result<()
 /// The task's most recent change: its row number, time, field, and old value.
 pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<(i64, i64, String, String)>, CoreError> {
     let mut statement = conn.prepare_cached(
-        "SELECT seq, at, field, old_value FROM task_change WHERE task_id = ?1 ORDER BY at DESC, seq DESC LIMIT 1",
+        "SELECT seq, at, field, old_value FROM task_change WHERE task_id = ?1 ORDER BY at DESC, event_id DESC LIMIT 1",
     )?;
     let mut rows = statement.query([task_id])?;
     Ok(match rows.next()? {
@@ -317,7 +319,7 @@ pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<V
     let order = if task_id.is_some() { "DESC" } else { "ASC" };
     let sql = format!(
         "SELECT task_id, at, field, old_value, new_value FROM task_change
-         WHERE ?1 IS NULL OR task_id = ?1 ORDER BY at {order}, seq {order}"
+         WHERE ?1 IS NULL OR task_id = ?1 ORDER BY at {order}, event_id {order}"
     );
     let changes = conn
         .prepare_cached(&sql)?
@@ -673,6 +675,34 @@ pub(crate) fn key_is_taken(conn: &Connection, key: &str, project_id: &str) -> Re
 
 /// Hands out the project's next task number and advances the counter.
 pub(crate) fn take_task_number(conn: &Connection, project_id: &str) -> Result<i64, CoreError> {
+    // Only the project origin hands out the original short sequence. Other writers
+    // use device-specific ranges, so offline creates keep their displayed identifiers.
+    let (device, origin): (String, String) = conn.query_row(
+        "SELECT device,writer FROM peer_clock,peer_cell
+        WHERE tbl='project' AND k=json_array(?1) AND f='alive'",
+        [project_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if device != origin {
+        let uuid = uuid::Uuid::parse_str(&device).map_err(|_| CoreError::invalid("Invalid device identity."))?;
+        let prefix = (uuid.as_u128() >> 98) as i64;
+        let base = (1i64 << 52) + (prefix << 22);
+        let last: i64 = conn.query_row(
+            "SELECT MAX(COALESCE((SELECT last FROM peer_numbers WHERE project_id=?1),?2),
+            COALESCE((SELECT MAX(number) FROM task WHERE project_id=?1 AND number>?2 AND number<?3),?2))",
+            params![project_id, base, base + (1 << 22)],
+            |r| r.get(0),
+        )?;
+        let number = last + 1;
+        if number >= base + (1 << 22) {
+            return Err(CoreError::invalid("This device's task number range is full."));
+        }
+        conn.execute(
+            "INSERT INTO peer_numbers VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET last=excluded.last",
+            params![project_id, number],
+        )?;
+        return Ok(number);
+    }
     let number: i64 =
         conn.query_row("SELECT next_number FROM project WHERE id = ?1", [project_id], |row| row.get(0))?;
     conn.execute("UPDATE project SET next_number = ?2 WHERE id = ?1", params![project_id, number + 1])?;
@@ -683,7 +713,7 @@ pub(crate) fn take_task_number(conn: &Connection, project_id: &str) -> Result<i6
 pub(crate) fn sync_next_number(conn: &Connection, project_id: &str) -> Result<(), CoreError> {
     conn.execute(
         "UPDATE project SET next_number = MAX(next_number,
-             (SELECT COALESCE(MAX(number), 0) + 1 FROM task WHERE project_id = ?1))
+             (SELECT COALESCE(MAX(number), 0) + 1 FROM task WHERE project_id = ?1 AND number < 4503599627370496))
          WHERE id = ?1",
         [project_id],
     )?;
@@ -729,7 +759,11 @@ pub(crate) fn next_label_order(conn: &Connection, project_id: &str) -> Result<i6
 }
 
 pub(crate) fn set_task_labels(conn: &Connection, task_id: &str, label_ids: &[String]) -> Result<(), CoreError> {
-    conn.execute("DELETE FROM task_label WHERE task_id = ?1", [task_id])?;
+    let wanted = serde_json::to_string(label_ids).expect("strings serialize");
+    conn.execute(
+        "DELETE FROM task_label WHERE task_id=?1 AND label_id NOT IN (SELECT value FROM json_each(?2))",
+        params![task_id, wanted],
+    )?;
     let mut statement = conn.prepare_cached("INSERT OR IGNORE INTO task_label (task_id, label_id) VALUES (?1, ?2)")?;
     for label_id in label_ids {
         statement.execute(params![task_id, label_id])?;

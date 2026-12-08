@@ -16,6 +16,18 @@ use crate::store::ProjectStore;
 
 pub(crate) use state::{Export, export, import, migrate};
 
+/// A native client supplies authenticated HTTPS and pagination. The core owns
+/// mapping, creation authority, durable recovery and three-way merge.
+#[uniffi::export(callback_interface)]
+pub trait GitHubHttp: Send + Sync {
+    fn request(&self, method: String, endpoint: String, body: Option<String>, paginate: bool) -> GitHubReply;
+}
+#[derive(uniffi::Record)]
+pub struct GitHubReply {
+    pub status: u16,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct GitHubRepo {
     pub project_id: String,
@@ -125,6 +137,9 @@ trait Transport {
     fn issue(&mut self, repo: &str, number: i64) -> Result<Issue, CoreError>;
     fn comments(&mut self, repo: &str, number: i64) -> Result<Vec<GitHubComment>, CoreError>;
     fn field_times(&mut self, repo: &str, issue: &Issue) -> Result<Times, CoreError>;
+    fn prepare_create(&mut self, _repo: &str, _fields: &Fields) -> Result<(), CoreError> {
+        Ok(())
+    }
     fn create(&mut self, repo: &str, marker: &str, fields: &Fields) -> Result<Issue, CoreError>;
     fn update(&mut self, repo: &str, issue: &Issue, fields: &Fields) -> Result<Issue, CoreError>;
 }
@@ -196,6 +211,22 @@ impl ProjectStore {
         Ok(GitHubTask { repo, ..GitHubTask::default() })
     }
 
+    pub fn sync_github_http(
+        &self,
+        project_id: Option<String>,
+        http: Box<dyn GitHubHttp>,
+    ) -> Result<Vec<GitHubSyncResult>, CoreError> {
+        self.sync_with(project_id.as_deref(), &mut gh::Gh::with_http(http))
+    }
+    pub fn link_github_repo_http(
+        &self,
+        project_id: String,
+        repo: String,
+        make_default: bool,
+        http: Box<dyn GitHubHttp>,
+    ) -> Result<GitHubRepo, CoreError> {
+        self.link_repo_with(&project_id, &repo, make_default, &mut gh::Gh::with_http(http))
+    }
     pub fn sync_github(&self, project_id: Option<String>) -> Result<Vec<GitHubSyncResult>, CoreError> {
         if let Some(id) = &project_id {
             db::project(&self.connection(), id)?;
@@ -338,10 +369,18 @@ impl ProjectStore {
                         work
                     }
                 }
-            } else if !binding.attempted || pull_succeeded {
+            } else if !binding.attempted && pull_succeeded {
                 self.push_new(link, &binding, remote, result)
             } else {
-                // An unread issue could carry the marker from the previous POST.
+                // A missing marker is not a negative acknowledgement. An accepted POST can
+                // still be in flight or absent from an eventually consistent issue inventory.
+                if pull_succeeded {
+                    first_error.get_or_insert_with(|| {
+                        CoreError::invalid(
+                            "Waiting for GitHub to confirm an earlier issue creation. No second request was sent.",
+                        )
+                    });
+                }
                 continue;
             };
             if let Err(error) = outcome {
@@ -368,9 +407,25 @@ impl ProjectStore {
         if state::task_for_issue(&transaction, link, issue.number)?.is_some() {
             return Ok(None);
         }
-        let recovered = if let Some(binding) = bindings.iter_mut().find(|binding| {
-            binding.attempted && binding.number.is_none() && issue.marker.as_ref() == Some(&binding.task_id)
-        }) {
+        // A marked issue can arrive before peer sync delivers its originating task.
+        // Leave it discoverable via the unbound-number scan on the next pull.
+        if let Some(marker) = &issue.marker {
+            let Some(candidate) = bindings.iter().find(|b| b.task_id == *marker && b.number.is_none()) else {
+                return Ok(None);
+            };
+            let creator: bool = transaction.query_row(
+                "SELECT peer_owner=(SELECT device FROM peer_clock) FROM task WHERE id=?1",
+                [marker],
+                |r| r.get(0),
+            )?;
+            if !candidate.attempted && !creator {
+                return Ok(None);
+            }
+        }
+        let recovered = if let Some(binding) = bindings
+            .iter_mut()
+            .find(|binding| binding.number.is_none() && issue.marker.as_ref() == Some(&binding.task_id))
+        {
             // Preserve the POST as the base so edits after creation can merge in both directions.
             let fields = if let Some(fields) = &binding.snapshot {
                 fields.clone()
@@ -388,9 +443,11 @@ impl ProjectStore {
                 None
             }
         } else {
+            let start: i64 = transaction.query_row("SELECT COALESCE(MAX(seq),0) FROM peer_cell", [], |r| r.get(0))?;
+            let observed = state::timestamp(&transaction, &issue.updated_at)?;
             let lane = lane_for(&transaction, &link.project_id, issue.fields.closed)?;
             let task = TaskItem {
-                id: db::new_id(),
+                id: remote_id(&link.project_id, "issue", &format!("{}#{}", link.repo, issue.number)),
                 project_id: link.project_id.clone(),
                 lane_id: lane.id.clone(),
                 number: db::take_task_number(&transaction, &link.project_id)?,
@@ -401,7 +458,7 @@ impl ProjectStore {
                 priority: Priority::NoPriority,
                 due_date: None,
                 sort_order: last_order(&transaction, &lane.id)?,
-                created_at: db::now_millis(),
+                created_at: observed,
                 completed_at: None,
                 label_ids: Vec::new(),
                 cycle_id: None,
@@ -419,7 +476,22 @@ impl ProjectStore {
             transaction.execute("DELETE FROM github_task WHERE task_id = ?1", [&task.id])?;
             state::insert_pending(&transaction, &task, &link.repo)?;
             state::save_issue(&transaction, link, &task.id, issue)?;
-            record(&transaction, &task.id, "GitHub: created", "", &format!("{}#{}", link.repo, issue.number))?;
+            let event_id = remote_id(&task.id, "history", "GitHub: created");
+            transaction.execute(
+                "INSERT INTO task_change(event_id,task_id,at,field,new_value) VALUES(?1,?2,?3,'GitHub: created',?4)",
+                params![event_id, task.id, observed, format!("{}#{}", link.repo, issue.number)],
+            )?;
+            // Independent imports of the same upstream revision are observations of
+            // that revision. Reading the issue later must not outrank an offline edit.
+            transaction.execute(
+                "UPDATE task SET peer_owner=(SELECT writer FROM peer_cell WHERE
+                tbl='project' AND k=json_array(?2) AND f='alive') WHERE id=?1",
+                params![task.id, link.project_id],
+            )?;
+            let tick = observed.saturating_mul(1000).max(1);
+            transaction
+                .execute("UPDATE peer_cell SET tick=?1 WHERE seq>?2 AND tbl!='project'", params![tick, start])?;
+            transaction.execute("UPDATE peer_clock SET tick=MAX(tick,?1)", [tick])?;
             None
         };
         transaction.commit()?;
@@ -551,21 +623,52 @@ impl ProjectStore {
         result: &mut GitHubSyncResult,
     ) -> Result<(), CoreError> {
         let fields = {
-            let mut connection = self.connection();
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let task = match db::task(&transaction, &binding.task_id) {
+            let connection = self.connection();
+            let task = match db::task(&connection, &binding.task_id) {
                 Ok(task) if task.archived_at.is_none() => task,
                 Ok(_) | Err(CoreError::NotFound { .. }) => return Ok(()),
                 Err(error) => return Err(error),
             };
-            let fields = state::fields(&transaction, &task)?;
-            // GitHub creates issues open. A separate PATCH closes a Done task's issue.
-            state::mark_attempted(&transaction, link, &task.id, &Fields { closed: false, ..fields.clone() })?;
-            transaction.commit()?;
-            fields
+            let creator: bool = connection.query_row(
+                "SELECT peer_owner=(SELECT device FROM peer_clock) FROM task WHERE id=?1",
+                [&task.id],
+                |r| r.get(0),
+            )?;
+            if !creator {
+                return Ok(());
+            }
+            state::fields(&connection, &task)?
         };
+        // Finish label/milestone creation before reserving the one allowed issue POST.
+        remote.prepare_create(&link.repo, &fields)?;
         if !self.can_push(&binding.task_id, link)? {
             return Ok(());
+        }
+        {
+            let mut connection = self.connection();
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let sent = Fields { closed: false, ..fields.clone() };
+            // Retain the owner's reservation independently of import Replace and binding resets.
+            let fresh = tx.execute(
+                "INSERT INTO peer_post(task_id,repo,payload) VALUES(?1,?2,?3)
+                ON CONFLICT(task_id,repo) DO NOTHING",
+                params![binding.task_id, link.repo, serde_json::to_string(&sent).expect("fields serialize")],
+            )? > 0;
+            let reserved: Option<String> = tx.query_row(
+                "SELECT payload FROM peer_post WHERE task_id=?1 AND repo=?2",
+                params![binding.task_id, link.repo],
+                |r| r.get(0),
+            )?;
+            let base = reserved
+                .map(|json| serde_json::from_str(&json))
+                .transpose()
+                .map_err(|e| CoreError::invalid(e.to_string()))?
+                .unwrap_or(sent);
+            state::mark_attempted(&tx, link, &binding.task_id, &base)?;
+            tx.commit()?;
+            if !fresh {
+                return Ok(());
+            }
         }
         let issue = remote.create(&link.repo, &binding.task_id, &fields)?;
         {
@@ -655,6 +758,14 @@ fn normalize_repo(repo: &str) -> Result<String, CoreError> {
     }
 }
 
+fn remote_id(project: &str, kind: &str, key: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        &serde_json::to_vec(&(project, kind, key)).expect("strings serialize"),
+    )
+    .to_string()
+}
+
 fn name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
@@ -728,7 +839,13 @@ fn lane_for(connection: &Connection, project: &str, closed: bool) -> Result<Lane
     }
     let name = db::DEFAULT_LANES.iter().find(|(_, kind)| *kind == status).map(|(name, _)| *name).unwrap_or_default();
     let lanes = db::lanes(connection, project)?;
-    let lane = Lane { id: db::new_id(), project_id: project.into(), name: name.into(), status, sort_order: 0 };
+    let lane = Lane {
+        id: remote_id(project, "lane", name),
+        project_id: project.into(),
+        name: name.into(),
+        status,
+        sort_order: 0,
+    };
     let index = if closed {
         lanes.len()
     } else {

@@ -458,3 +458,153 @@ fn saving_priority_from_a_stale_editor_preserves_pulled_notes() {
     sync(&store, &mut github);
     assert_eq!(github.repos[FIRST].issues[&1].fields.notes, "Pulled from GitHub");
 }
+
+#[test]
+fn peer_and_github_orders_preserve_creation_and_independent_fields() {
+    use crate::peer::tests::send;
+    for seed in 0..6 {
+        let (a, project, mut github) = setup();
+        let b = ProjectStore::open(":memory:".into()).unwrap();
+        let task = add_local(&a, &project, "First");
+        send(&a, &b);
+        sync(&b, &mut github);
+        assert!(github.repos[FIRST].issues.is_empty());
+        // The creator may lose its reply while the other device sees the issue first.
+        github.lose_create_response = true;
+        assert!(a.sync_with(None, &mut github).unwrap()[0].error.is_some());
+        sync(&b, &mut github);
+        sync(&a, &mut github);
+        send(&a, &b);
+        send(&b, &a);
+        assert_eq!(b.tasks(project.clone()).unwrap().len(), 1);
+        let mut on_a = a.tasks(project.clone()).unwrap().remove(0);
+        on_a.title = "New title".into();
+        a.update_task(on_a).unwrap();
+        let mut on_b = b.tasks(project.clone()).unwrap().remove(0);
+        on_b.notes = "New notes".into();
+        b.update_task(on_b).unwrap();
+        let mut n = seed + 1u32;
+        for _ in 0..16 {
+            n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+            match (n >> 16) % 4 {
+                0 => send(&a, &b),
+                1 => send(&b, &a),
+                2 => {
+                    sync(&a, &mut github);
+                }
+                _ => {
+                    sync(&b, &mut github);
+                }
+            }
+        }
+        send(&a, &b);
+        send(&b, &a);
+        sync(&a, &mut github);
+        sync(&b, &mut github);
+        assert_eq!(github.repos[FIRST].issues.len(), 1);
+        assert_eq!(github.repos[FIRST].issues[&1].fields.title, "New title");
+        assert_eq!(github.repos[FIRST].issues[&1].fields.notes, "New notes");
+        assert_eq!(a.github_task(task.id.clone()).unwrap().number, Some(1));
+    }
+}
+
+#[test]
+fn two_independent_imports_of_one_issue_keep_an_intervening_offline_edit() {
+    use crate::peer::tests::send;
+    let (a, p, mut gh) = setup();
+    let b = ProjectStore::open(":memory:".into()).unwrap();
+    send(&a, &b);
+    gh.repos.get_mut(FIRST).unwrap().add(remote_fields("Existing issue"), None);
+    sync(&a, &mut gh);
+    let mut task = a.tasks(p.clone()).unwrap().remove(0);
+    task.notes = "Edited offline".into();
+    a.update_task(task).unwrap();
+    sync(&b, &mut gh);
+    send(&b, &a);
+    send(&a, &b);
+    for store in [&a, &b] {
+        let tasks = store.tasks(p.clone()).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].notes, "Edited offline");
+        assert_eq!(
+            store.task_history(tasks[0].id.clone()).unwrap().iter().filter(|h| h.field == "GitHub: created").count(),
+            1
+        );
+    }
+    sync(&b, &mut gh);
+    assert_eq!(gh.repos[FIRST].issues[&1].fields.notes, "Edited offline");
+}
+
+#[test]
+fn an_invisible_accepted_post_is_never_retried() {
+    let (a, p, mut gh) = setup();
+    add_local(&a, &p, "Once");
+    gh.lose_create_response = true;
+    assert!(a.sync_with(None, &mut gh).unwrap()[0].error.is_some());
+    let accepted = gh.repos.get_mut(FIRST).unwrap().issues.remove(&1).unwrap();
+    assert!(a.sync_with(None, &mut gh).unwrap()[0].error.is_some());
+    assert_eq!(gh.repos[FIRST].next_number, 1);
+    gh.repos.get_mut(FIRST).unwrap().issues.insert(1, accepted);
+    sync(&a, &mut gh);
+    assert_eq!(gh.repos[FIRST].issues.len(), 1);
+}
+
+#[test]
+fn http_callback_uses_the_existing_issue_mapper_without_a_gh_executable() {
+    struct OfflineHttp;
+    impl GitHubHttp for OfflineHttp {
+        fn request(&self, method: String, endpoint: String, _body: Option<String>, paginate: bool) -> GitHubReply {
+            assert_eq!(method, "GET");
+            let (status, body) = if endpoint == "repos/owner/first" {
+                assert!(!paginate);
+                (200, r#"{"full_name":"owner/first","has_issues":true}"#)
+            } else {
+                assert!(paginate && endpoint.starts_with("repos/owner/first/issues?"));
+                (503, "")
+            };
+            GitHubReply { status, body: body.into() }
+        }
+    }
+    let store = ProjectStore::open(":memory:".into()).unwrap();
+    let p = store.create_project("Mobile".into()).unwrap();
+    store.link_github_repo_http(p.id.clone(), FIRST.into(), true, Box::new(OfflineHttp)).unwrap();
+    assert!(
+        store.sync_github_http(Some(p.id), Box::new(OfflineHttp)).unwrap()[0].error.as_ref().unwrap().contains("503")
+    );
+}
+
+#[test]
+fn clearing_a_concurrent_repo_selection_does_not_restore_the_losing_route() {
+    use crate::peer::tests::send;
+    let (a, p, mut gh) = setup();
+    a.link_repo_with(&p, SECOND, false, &mut gh).unwrap();
+    let t = add_local(&a, &p, "Routes");
+    let b = ProjectStore::open(":memory:".into()).unwrap();
+    a.set_task_github_repo(t.id.clone(), None).unwrap();
+    send(&a, &b);
+    a.set_task_github_repo(t.id.clone(), Some(FIRST.into())).unwrap();
+    b.set_task_github_repo(t.id.clone(), Some(SECOND.into())).unwrap();
+    send(&a, &b);
+    send(&b, &a);
+    a.set_task_github_repo(t.id.clone(), None).unwrap();
+    send(&a, &b);
+    send(&b, &a);
+    for s in [&a, &b] {
+        assert_eq!(s.github_task(t.id.clone()).unwrap().repo, None);
+    }
+}
+
+#[test]
+fn replacing_from_a_pre_post_backup_cannot_issue_another_post() {
+    let (a, p, mut gh) = setup();
+    let t = add_local(&a, &p, "Once");
+    let backup = a.export_json().unwrap();
+    sync(&a, &mut gh);
+    a.import_json(backup, crate::ImportMode::Replace).unwrap();
+    let accepted = gh.repos.get_mut(FIRST).unwrap().issues.remove(&1).unwrap();
+    a.sync_with(None, &mut gh).unwrap();
+    assert_eq!(gh.repos[FIRST].next_number, 1);
+    gh.repos.get_mut(FIRST).unwrap().issues.insert(1, accepted);
+    sync(&a, &mut gh);
+    assert_eq!(a.github_task(t.id).unwrap().number, Some(1));
+}

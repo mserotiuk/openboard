@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,11 @@ const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
 /// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
 /// version 9 GitHub sync state, and version 10 the fields sent with an unconfirmed issue creation.
+/// Version 11 preserves task creation authority and stable history event IDs.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
@@ -53,9 +54,19 @@ struct ExportFile {
     #[serde(default)]
     pins: Vec<Pin>,
     #[serde(default)]
-    history: Vec<TaskChange>,
+    history: Vec<HistoryEvent>,
+    #[serde(default)]
+    task_owners: BTreeMap<String, String>,
     #[serde(default)]
     github: github::Export,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HistoryEvent {
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(flatten)]
+    change: TaskChange,
 }
 
 pub(crate) fn export(connection: &Connection) -> Result<String, CoreError> {
@@ -82,11 +93,28 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
         modules: db::modules(connection, only)?,
         tasks: db::all_tasks(connection)?.into_iter().filter(|t| keep(&t.project_id)).collect(),
         pins: db::pins(connection, only)?,
-        history: {
-            let tasks: HashSet<String> =
-                db::all_tasks(connection)?.into_iter().filter(|t| keep(&t.project_id)).map(|t| t.id).collect();
-            db::task_changes(connection, None)?.into_iter().filter(|c| tasks.contains(&c.task_id)).collect()
-        },
+        task_owners: connection
+            .prepare("SELECT id,peer_owner FROM task WHERE ?1 IS NULL OR project_id=?1")?
+            .query_map([only], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?,
+        history: connection
+            .prepare(
+                "SELECT event_id,task_id,at,field,old_value,new_value FROM task_change
+            JOIN task ON task.id=task_change.task_id WHERE ?1 IS NULL OR task.project_id=?1 ORDER BY at,event_id",
+            )?
+            .query_map([only], |r| {
+                Ok(HistoryEvent {
+                    event_id: Some(r.get(0)?),
+                    change: TaskChange {
+                        task_id: r.get(1)?,
+                        at: r.get(2)?,
+                        field: r.get(3)?,
+                        old_value: r.get(4)?,
+                        new_value: r.get(5)?,
+                    },
+                })
+            })?
+            .collect::<Result<_, _>>()?,
     };
     serde_json::to_string_pretty(&file).map_err(|error| CoreError::Storage { message: error.to_string() })
 }
@@ -177,17 +205,33 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
         let number = db::take_task_number(&transaction, &task.project_id)?;
         place_task(&transaction, task, number)?;
     }
-    // History of tasks in the file replaces what the store had for them.
-    let with_history: HashSet<&str> = file.history.iter().map(|change| change.task_id.as_str()).collect();
-    for task_id in &with_history {
-        if db::task(&transaction, task_id).is_ok() {
-            transaction.execute("DELETE FROM task_change WHERE task_id = ?1", [task_id])?;
+    let task_ids: HashSet<_> = file.tasks.iter().map(|t| t.id.as_str()).collect();
+    for (task, owner) in file.task_owners {
+        if uuid::Uuid::parse_str(&owner).is_err() || !task_ids.contains(task.as_str()) {
+            return Err(CoreError::import("Invalid task owner in export."));
         }
+        transaction.execute("UPDATE task SET peer_owner=?2 WHERE id=?1", rusqlite::params![task, owner])?;
     }
-    for change in &file.history {
-        if with_history.contains(change.task_id.as_str()) && db::task(&transaction, &change.task_id).is_ok() {
-            db::record_change(&transaction, change)?;
+    let mut occurrences = BTreeMap::new();
+    for event in file.history {
+        let c = event.change;
+        if db::task(&transaction, &c.task_id).is_err() {
+            continue;
         }
+        let id = match event.event_id {
+            Some(id) => id,
+            None => {
+                let content = serde_json::to_string(&c).expect("history serializes");
+                let n = occurrences.entry(content.clone()).or_insert(0);
+                *n += 1;
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, format!("{content}/{n}").as_bytes()).to_string()
+            }
+        };
+        transaction.execute(
+            "INSERT INTO task_change(event_id,task_id,at,field,old_value,new_value)
+            VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(event_id) DO NOTHING",
+            rusqlite::params![id, c.task_id, c.at, c.field, c.old_value, c.new_value],
+        )?;
     }
     // A pin whose item is missing or in another project is dropped, not an error. A pin for an item
     // that already has one replaces it.

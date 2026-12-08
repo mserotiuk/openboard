@@ -351,7 +351,7 @@ pub(super) fn label_ids(connection: &Connection, project: &str, labels: &[Label]
                 return Ok(found.id.clone());
             }
             let created = TaskLabel {
-                id: db::new_id(),
+                id: remote_id(project, "label", &name_key(&label.name)),
                 project_id: project.into(),
                 name: label.name.clone(),
                 color: nearest_color(&label.color).into(),
@@ -376,7 +376,7 @@ pub(super) fn module_id(
         return Ok(Some(found.id));
     }
     let module = Module {
-        id: db::new_id(),
+        id: remote_id(project, "module", &name_key(&milestone.title)),
         project_id: project.into(),
         name: milestone.title.clone(),
         description: milestone.description.clone(),

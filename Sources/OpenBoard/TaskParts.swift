@@ -165,7 +165,7 @@ struct TaskMenu: View {
         Picker("Type", selection: Binding(get: { task.kind }, set: { kind in
             var edited = task
             edited.kind = kind
-            model.save(edited)
+            model.save(edited, from: task)
         })) {
             ForEach(TaskKind.all, id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
         }

@@ -54,23 +54,17 @@ extension AppModel {
     /// Saves the sheet's edits to the work item it opened. Returns `false` for an empty title.
     @discardableResult
     func apply(_ draft: TaskDraft) -> Bool {
-        guard let id = draft.editingTaskID, let task = tasks.first(where: { $0.id == id }) else { return false }
-        let title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return false }
-        var edited = task
-        edited.title = title
+        guard let original = draft.originalTask else { return false }
+        var edited = original
+        edited.title = draft.title
         edited.notes = draft.notes
         edited.kind = draft.kind
         edited.priority = draft.priority
         edited.dueDate = draft.dueDate
         edited.moduleId = draft.moduleID
-        save(edited)
-        if Set(task.labelIds) != draft.labelIDs {
-            attempt { try store.setTaskLabels(taskId: id, labelIds: Array(draft.labelIDs)) }
-        }
-        if draft.laneID != task.laneId, let lane = lanes(forProject: task.projectId).first(where: { $0.id == draft.laneID }) {
-            moveTask(id, to: lane, at: 0)
-        }
+        edited.laneId = draft.laneID
+        if Set(original.labelIds) != draft.labelIDs { edited.labelIds = draft.labelIDs.sorted() }
+        guard save(edited, from: original) else { return false }
         reloadTasks()
         return true
     }
@@ -115,10 +109,9 @@ extension AppModel {
     func setPriority(_ priority: Priority, of task: TaskItem) {
         var edited = task
         edited.priority = priority
-        save(edited)
+        save(edited, from: task)
     }
 
-    /// Saves edits from the inspector without reloading, so nothing reorders while someone types.
     /// Saves a title edited in place. An empty title keeps the old one.
     func renameTask(_ task: TaskItem, to title: String) {
         renamingTaskID = nil
@@ -126,7 +119,7 @@ extension AppModel {
         guard !trimmed.isEmpty, trimmed != task.title else { return }
         var edited = task
         edited.title = trimmed
-        save(edited)
+        save(edited, from: task)
     }
 
     /// Selects the task, or starts renaming it when it is already selected (like a name in Finder).
@@ -138,13 +131,17 @@ extension AppModel {
         }
     }
 
-    func save(_ task: TaskItem) {
-        guard let index = tasks.firstIndex(where: { $0.id == task.id }),
-              tasks[index] != task,
-              !task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let saved = attempt({ try store.updateTask(task: task) })
-        else { return }
+    /// Saves only the changes made by this editor without reloading the board while someone types.
+    @discardableResult
+    func save(_ task: TaskItem, from original: TaskItem) -> Bool {
+        guard task.id == original.id,
+              let index = tasks.firstIndex(where: { $0.id == task.id }),
+              !task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return false }
+        if task == original { return true }
+        guard let saved = attempt({ try store.updateTaskFrom(original: original, task: task) }) else { return false }
         replaceLocally(saved, at: index)
+        return true
     }
 
     /// Marks a just-dropped task so its card skips the move animation while the board settles.

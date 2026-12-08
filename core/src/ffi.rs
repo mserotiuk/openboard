@@ -201,6 +201,7 @@ fn dispatch(store: &ProjectStore, method: &str, args: &Value) -> Result<Result<V
         "tasks" => to_json(store.tasks(a.get("project_id")?)),
         "create_task" => to_json(store.create_task(a.get("lane_id")?, a.get("title")?, a.get("at_top")?)),
         "update_task" => to_json(store.update_task(a.get::<TaskItem>("task")?)),
+        "update_task_from" => to_json(store.update_task_from(a.get("original")?, a.get("task")?)),
         "move_task" => to_json(store.move_task(a.get("id")?, a.get("lane_id")?, a.get("index")?)),
         "set_task_status" => to_json(store.set_task_status(a.get("id")?, a.get::<TaskStatus>("status")?)),
         "delete_task" => to_json(store.delete_task(a.get("id")?)),

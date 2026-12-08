@@ -44,6 +44,7 @@ struct FakeRepo {
     times: BTreeMap<i64, Times>,
     next_number: i64,
     omit_from_delta: BTreeSet<i64>,
+    fail_issue_lookup: bool,
 }
 
 impl FakeRepo {
@@ -105,7 +106,11 @@ impl Transport for FakeGitHub {
     }
 
     fn issue(&mut self, repo: &str, number: i64) -> Result<Issue, CoreError> {
-        Ok(self.repos[repo].issues[&number].clone())
+        let repo = &self.repos[repo];
+        if repo.fail_issue_lookup {
+            return Err(CoreError::invalid("Issue lookup failed"));
+        }
+        Ok(repo.issues[&number].clone())
     }
 
     fn comments(&mut self, repo: &str, number: i64) -> Result<Vec<GitHubComment>, CoreError> {
@@ -353,4 +358,88 @@ fn backfills_issues_that_the_issue_inventory_sees_before_the_incremental_feed() 
     changed.fields.title = "Edit missing from delta".into();
     sync(&store, &mut github);
     assert_eq!(store.tasks(project).unwrap()[0].title, "Edit missing from delta");
+}
+
+#[test]
+fn a_failed_recovery_lookup_does_not_retry_the_create() {
+    let (store, project, mut github) = setup();
+    let task = add_local(&store, &project, "Create once");
+    github.lose_create_response = true;
+    assert!(store.sync_with(None, &mut github).unwrap()[0].error.is_some());
+
+    let remote = github.repos.get_mut(FIRST).unwrap();
+    remote.omit_from_delta.insert(1);
+    remote.fail_issue_lookup = true;
+    let result = &store.sync_with(None, &mut github).unwrap()[0];
+    assert_eq!(result.error.as_deref(), Some("Issue lookup failed"));
+    assert_eq!(github.repos[FIRST].issues.len(), 1);
+    assert_eq!(store.github_task(task.id.clone()).unwrap().number, None);
+
+    github.repos.get_mut(FIRST).unwrap().fail_issue_lookup = false;
+    sync(&store, &mut github);
+    assert_eq!(store.github_task(task.id).unwrap().number, Some(1));
+    assert_eq!(github.repos[FIRST].issues.len(), 1);
+}
+
+#[test]
+fn recovery_merges_github_body_edits_against_the_body_sent_in_the_create() {
+    let (store, project, mut github) = setup();
+    let task = add_local(&store, &project, "Create once");
+    let task = store.update_task(TaskItem { notes: "Sent body".into(), ..task }).unwrap();
+    github.lose_create_response = true;
+    assert!(store.sync_with(None, &mut github).unwrap()[0].error.is_some());
+
+    store.update_task(TaskItem { notes: "Local edit after POST".into(), ..task.clone() }).unwrap();
+    let repo = github.repos.get_mut(FIRST).unwrap();
+    let remote = repo.issues.get_mut(&1).unwrap();
+    assert_eq!(remote.fields.notes, "Sent body");
+    remote.fields.notes = "Edited on GitHub".into();
+    remote.updated_at = "2099-01-01T00:00:00Z".into();
+    let notes = state::timestamp(&store.connection(), &remote.updated_at).unwrap();
+    repo.times.insert(1, Times { notes, ..Times::default() });
+    let reopened = ProjectStore::open(":memory:".into()).unwrap();
+    reopened.import_json(store.export_json().unwrap(), crate::ImportMode::Replace).unwrap();
+
+    assert_eq!(sync(&reopened, &mut github)[0].conflicts, 1);
+    assert_eq!(reopened.tasks(project).unwrap()[0].notes, "Edited on GitHub");
+    assert_eq!(github.repos[FIRST].issues[&1].fields.notes, "Edited on GitHub");
+    assert!(reopened.task_history(task.id).unwrap().iter().any(|change| {
+        change.field == "GitHub: notes conflict"
+            && change.old_value == "Local edit after POST"
+            && change.new_value == "Edited on GitHub"
+    }));
+}
+
+#[test]
+fn merging_a_pending_export_preserves_an_established_binding_for_that_repo() {
+    let (store, project, mut github) = setup();
+    let task = add_local(&store, &project, "Create once");
+    let pending = store.export_json().unwrap();
+    sync(&store, &mut github);
+
+    store.import_json(pending, crate::ImportMode::Merge).unwrap();
+    assert_eq!(store.github_task(task.id).unwrap().number, Some(1));
+    sync(&store, &mut github);
+    assert_eq!(github.repos[FIRST].issues.len(), 1);
+    assert_eq!(store.tasks(project).unwrap().len(), 1);
+}
+
+#[test]
+fn saving_priority_from_a_stale_editor_preserves_pulled_notes() {
+    let (store, project, mut github) = setup();
+    let task = add_local(&store, &project, "Edit priority");
+    sync(&store, &mut github);
+    let original = store.tasks(project.clone()).unwrap().into_iter().next().unwrap();
+    let remote = github.repos.get_mut(FIRST).unwrap().issues.get_mut(&1).unwrap();
+    remote.fields.notes = "Pulled from GitHub".into();
+    remote.updated_at = "2099-01-01T00:00:00Z".into();
+    sync(&store, &mut github);
+
+    let edited = TaskItem { priority: Priority::High, ..original.clone() };
+    let saved = store.update_task_from(original, edited).unwrap();
+    assert_eq!(saved.priority, Priority::High);
+    assert_eq!(saved.notes, "Pulled from GitHub");
+    assert_eq!(store.task_history(task.id).unwrap()[0].field, "priority");
+    sync(&store, &mut github);
+    assert_eq!(github.repos[FIRST].issues[&1].fields.notes, "Pulled from GitHub");
 }

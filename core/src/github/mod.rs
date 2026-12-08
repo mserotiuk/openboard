@@ -300,14 +300,21 @@ impl ProjectStore {
         }
 
         for (&number, issue) in &issues {
-            if let Some(id) = ids.get(&number) {
-                if let Err(error) = self.merge_issue(link, id, issue, remote, result) {
-                    first_error.get_or_insert(error);
-                }
-            } else if let Err(error) = self.receive_new(link, issue, &mut bound, result) {
+            let outcome = if let Some(id) = ids.get(&number) {
+                self.merge_issue(link, id, issue, remote, result)
+            } else {
+                self.receive_new(link, issue, &mut bound, result).and_then(|recovered| {
+                    if let Some(id) = recovered {
+                        self.merge_issue(link, &id, issue, remote, result)?;
+                    }
+                    Ok(())
+                })
+            };
+            if let Err(error) = outcome {
                 first_error.get_or_insert(error);
             }
         }
+        let pull_succeeded = first_error.is_none();
         // Refresh from SQLite after imports and recovery of any earlier issue creations.
         let bindings = state::bindings(&self.connection(), link)?;
         for binding in bindings {
@@ -331,8 +338,11 @@ impl ProjectStore {
                         work
                     }
                 }
-            } else {
+            } else if !binding.attempted || pull_succeeded {
                 self.push_new(link, &binding, remote, result)
+            } else {
+                // An unread issue could carry the marker from the previous POST.
+                continue;
             };
             if let Err(error) = outcome {
                 first_error.get_or_insert(error);
@@ -347,25 +357,36 @@ impl ProjectStore {
         issue: &Issue,
         bindings: &mut [state::Binding],
         result: &mut GitHubSyncResult,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Option<String>, CoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if state::ignored(&transaction, link, issue)? {
             state::ignore_number(&transaction, link, issue.number)?;
             transaction.commit()?;
-            return Ok(());
+            return Ok(None);
         }
         if state::task_for_issue(&transaction, link, issue.number)?.is_some() {
-            return Ok(());
+            return Ok(None);
         }
-        if let Some(binding) = bindings.iter_mut().find(|binding| {
+        let recovered = if let Some(binding) = bindings.iter_mut().find(|binding| {
             binding.attempted && binding.number.is_none() && issue.marker.as_ref() == Some(&binding.task_id)
         }) {
-            // A previous POST succeeded before the local commit (or GitHub's reply) was lost.
-            if !state::save_issue(&transaction, link, &binding.task_id, issue)? {
-                state::ignore_number(&transaction, link, issue.number)?;
-            }
+            // Preserve the POST as the base so edits after creation can merge in both directions.
+            let fields = if let Some(fields) = &binding.snapshot {
+                fields.clone()
+            } else {
+                // Older attempts have no saved payload. Pull differences into History.
+                let local = state::fields(&transaction, &db::task(&transaction, &binding.task_id)?)?;
+                Fields { closed: false, ..local }
+            };
+            let base = Issue { fields, ..issue.clone() };
             binding.number = Some(issue.number);
+            if state::save_issue(&transaction, link, &binding.task_id, &base)? {
+                Some(binding.task_id.clone())
+            } else {
+                state::ignore_number(&transaction, link, issue.number)?;
+                None
+            }
         } else {
             let lane = lane_for(&transaction, &link.project_id, issue.fields.closed)?;
             let task = TaskItem {
@@ -399,10 +420,11 @@ impl ProjectStore {
             state::insert_pending(&transaction, &task, &link.repo)?;
             state::save_issue(&transaction, link, &task.id, issue)?;
             record(&transaction, &task.id, "GitHub: created", "", &format!("{}#{}", link.repo, issue.number))?;
-        }
+            None
+        };
         transaction.commit()?;
         result.pulled += 1;
-        Ok(())
+        Ok(recovered)
     }
 
     fn merge_issue(
@@ -537,7 +559,8 @@ impl ProjectStore {
                 Err(error) => return Err(error),
             };
             let fields = state::fields(&transaction, &task)?;
-            state::mark_attempted(&transaction, link, &task.id)?;
+            // GitHub creates issues open. A separate PATCH closes a Done task's issue.
+            state::mark_attempted(&transaction, link, &task.id, &Fields { closed: false, ..fields.clone() })?;
             transaction.commit()?;
             fields
         };

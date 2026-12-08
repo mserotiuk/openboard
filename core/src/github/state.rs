@@ -177,6 +177,7 @@ pub(super) struct Binding {
     pub project_id: String,
     pub repo: String,
     pub number: Option<i64>,
+    /// The last synced fields, or the fields sent in an unconfirmed POST.
     pub snapshot: Option<Fields>,
     pub attempted: bool,
     pub missing: bool,
@@ -270,10 +271,15 @@ pub(super) fn insert_pending(connection: &Connection, task: &TaskItem, repo: &st
     Ok(())
 }
 
-pub(super) fn mark_attempted(connection: &Connection, link: &GitHubRepo, id: &str) -> Result<(), CoreError> {
+pub(super) fn mark_attempted(
+    connection: &Connection,
+    link: &GitHubRepo,
+    id: &str,
+    fields: &Fields,
+) -> Result<(), CoreError> {
     connection.execute(
-        "UPDATE github_task SET attempted=1 WHERE task_id=?1 AND project_id=?2 AND repo=?3",
-        params![id, link.project_id, link.repo],
+        "UPDATE github_task SET attempted=1, snapshot=?4 WHERE task_id=?1 AND project_id=?2 AND repo=?3",
+        params![id, link.project_id, link.repo, encode(fields)?],
     )?;
     Ok(())
 }
@@ -449,17 +455,21 @@ pub(crate) fn import(connection: &Connection, data: Export) -> Result<(), CoreEr
         let repo = normalize_repo(&binding.repo)?;
         if db::task(connection, &binding.task_id)?.project_id != binding.project_id
             || binding.number.is_some_and(|number| number <= 0)
-            || binding.number.is_some() != binding.snapshot.is_some()
+            || (binding.number.is_some() && binding.snapshot.is_none())
+            || (binding.number.is_none() && binding.snapshot.is_some() && !binding.attempted)
         {
             return Err(CoreError::import("An invalid GitHub issue link was found in the export."));
         }
+        // An older pending export must keep an issue created for this task and repo since export.
         connection.execute(
             "INSERT INTO github_task(task_id,project_id,repo,number,snapshot,attempted,missing,comments,title_at,notes_at,closed_at,labels_at,milestone_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(task_id) DO UPDATE SET project_id=excluded.project_id, repo=excluded.repo, number=excluded.number,
                  snapshot=excluded.snapshot, attempted=excluded.attempted, missing=excluded.missing,
                  comments=excluded.comments, title_at=excluded.title_at, notes_at=excluded.notes_at, closed_at=excluded.closed_at,
-                 labels_at=excluded.labels_at, milestone_at=excluded.milestone_at",
+                 labels_at=excluded.labels_at, milestone_at=excluded.milestone_at
+             WHERE excluded.number IS NOT NULL OR github_task.number IS NULL
+                OR github_task.repo != excluded.repo OR github_task.project_id != excluded.project_id",
             params![binding.task_id, binding.project_id, repo, binding.number, binding.snapshot.as_ref().map(encode).transpose()?,
                 binding.attempted, binding.missing, encode(&binding.comments)?, binding.times.title, binding.times.notes,
                 binding.times.closed, binding.times.labels, binding.times.milestone],

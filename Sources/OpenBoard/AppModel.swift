@@ -49,8 +49,9 @@ struct TaskDraft: Identifiable {
     var labelIDs: Set<String> = []
     var dueDate: String?
     var moduleID: String?
-    /// The work item being edited; `nil` for a new one.
-    var editingTaskID: String?
+    /// The work item when the editor opened; `nil` for a new one.
+    var originalTask: TaskItem?
+    var editingTaskID: String? { originalTask?.id }
 }
 
 extension TaskDraft {
@@ -58,7 +59,7 @@ extension TaskDraft {
         self.init(
             projectID: task.projectId, laneID: task.laneId, title: task.title, notes: task.notes, kind: task.kind,
             priority: task.priority, labelIDs: Set(task.labelIds), dueDate: task.dueDate, moduleID: task.moduleId,
-            editingTaskID: task.id
+            originalTask: task
         )
     }
 }

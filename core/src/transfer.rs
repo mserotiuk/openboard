@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db;
 use crate::error::CoreError;
+use crate::github;
 use crate::model::{
     Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, Project, TaskChange, TaskItem, TaskLabel,
     normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
@@ -12,11 +13,12 @@ use crate::model::{
 
 const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
-/// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks.
+/// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
+/// and version 9 GitHub sync state.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +54,8 @@ struct ExportFile {
     pins: Vec<Pin>,
     #[serde(default)]
     history: Vec<TaskChange>,
+    #[serde(default)]
+    github: github::Export,
 }
 
 pub(crate) fn export(connection: &Connection) -> Result<String, CoreError> {
@@ -67,6 +71,7 @@ pub(crate) fn export_project(connection: &Connection, project_id: &str) -> Resul
 fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String, CoreError> {
     let keep = |id: &str| only.is_none_or(|only| only == id);
     let file = ExportFile {
+        github: github::export(connection, only)?,
         format: FORMAT.into(),
         version: VERSION,
         exported_at: db::now_millis(),
@@ -196,6 +201,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
             db::upsert_pin(&transaction, pin)?;
         }
     }
+    github::import(&transaction, file.github)?;
     transaction.commit()?;
 
     Ok(ImportSummary { projects: file.projects.len() as u32, tasks: file.tasks.len() as u32 })
@@ -215,7 +221,13 @@ fn place_task(connection: &Connection, task: &TaskItem, number: i64) -> Result<(
     let module_id =
         task.module_id.clone().filter(|id| db::module(connection, id).is_ok_and(|m| in_project(&m.project_id)));
     let placed = TaskItem { lane_id: lane.id, number, cycle_id, module_id, ..task.clone() }.with_status(lane.status);
+    let already_exists = connection
+        .query_row("SELECT EXISTS(SELECT 1 FROM task WHERE id=?1)", [&task.id], |row| row.get::<_, bool>(0))?;
     db::upsert_task(connection, &placed)?;
+    if !already_exists {
+        // Imports are restored data. Only an explicit binding in the file joins the sync queue.
+        connection.execute("DELETE FROM github_task WHERE task_id=?1", [&task.id])?;
+    }
     let label_ids: Vec<String> = task
         .label_ids
         .iter()

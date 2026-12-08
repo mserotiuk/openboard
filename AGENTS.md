@@ -36,6 +36,10 @@ openboard done WEB-12                               move to the Done lane
 openboard archive WEB-12                            hide it from the board; kept, with its history
 openboard restore WEB-12                            bring an archived item back to its lane
 openboard delete WEB-12 --yes                       delete for good (no undo); prefer archive
+openboard repos WEB                                 list linked repos, defaults, last sync, and errors
+openboard link WEB owner/name [--default]           validate and link a repo with gh
+openboard unlink WEB owner/name                     pause sync with that repo and keep its work items
+openboard sync [WEB]                                pull and push GitHub Issues now
 openboard mcp                                       run as an MCP server on stdin and stdout
 ```
 
@@ -44,11 +48,22 @@ Notes are Markdown (headings, lists, `- [ ]` checklists, quotes, code, bold, ita
 `--label` repeats; on `edit` it replaces all labels, while `--add-label` and `--remove-label`
 change some. `--append-notes` adds a paragraph to the notes; prefer it to rewriting `--notes`.
 
+## GitHub Issues
+
+Run `gh auth login`, link a repo, and run `openboard sync WEB`. New work items use the project's
+current default repo when created. In the macOS task panel, choose another linked repo or **Local only**.
+Changing a task's repo leaves its original issue in GitHub. Unlinking a repo pauses its work items
+and relinking resumes them. Archive hides a local task and pauses its outgoing changes. Delete removes
+its local copy and leaves the GitHub issue alone. `show` includes the linked issue and its cached comments.
+
+The macOS app syncs on launch and every five minutes. Run Project › Sync with GitHub (⇧⌘G) to sync
+now. Choose Project › GitHub Repositories (⌥⌘G) to manage repo links and see sync errors.
+
 ## MCP
 
 Add it to Claude Code with `claude mcp add openboard -- openboard mcp`. Tools: `list_projects`,
 `list_tasks`, `get_task`, `search_tasks`, `create_task`, `update_task`, `archive_task`,
-`restore_task`. They take the same fields as the command, in snake_case (`append_notes`,
+`restore_task`, `sync_github`. They take the same fields as the command, in snake_case (`append_notes`,
 `add_labels`, `include_done`, `archived`). There is no delete tool: archive instead, which the user
 can undo in the app.
 

@@ -128,6 +128,15 @@ pub const TOOLS: &[Tool] = &[
         description: "Bring an archived work item back to the board, in the lane it left.",
         schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
     },
+    Tool {
+        name: "sync_github",
+        description: "Pull and push GitHub Issues for one project or all active projects with linked repos.",
+        schema: || {
+            json!({
+                "type": "object", "properties": {"project": {"type": "string", "description": "Project key, like WEB. Omit to sync all active projects."}}
+            })
+        },
+    },
 ];
 
 /// Runs one tool. `delete_task` is here too, for the command; MCP clients don't see it.
@@ -143,6 +152,24 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "archive_task" => archive_task(store, &args),
         "restore_task" => restore_task(store, &args),
         "delete_task" => delete_task(store, &args),
+        "sync_github" => {
+            let project = args.text("project").map(|key| project_by_key(store, &key)).transpose()?;
+            Ok(json!(store.sync_github(project.map(|project| project.id))?))
+        }
+        "github_repos" => {
+            let project = project_by_key(store, &args.required("project")?)?;
+            Ok(json!(store.github_repos(project.id)?))
+        }
+        "link_github_repo" => {
+            let project = project_by_key(store, &args.required("project")?)?;
+            Ok(json!(store.link_github_repo(project.id, args.required("repo")?, args.flag("default"))?))
+        }
+        "unlink_github_repo" => {
+            let project = project_by_key(store, &args.required("project")?)?;
+            let repo = args.required("repo")?;
+            store.unlink_github_repo(project.id, repo.clone())?;
+            Ok(json!({"unlinked": repo}))
+        }
         other => Err(CoreError::invalid(format!("Unknown tool '{other}'."))),
     }
 }
@@ -393,6 +420,10 @@ fn list_tasks(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
 fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let (context, task) = find_task(store, &args.required("id")?)?;
     let mut value = context.task_json(&task, true);
+    let github = store.github_task(task.id.clone())?;
+    if github.repo.is_some() {
+        value["github"] = json!(github);
+    }
     value["history"] = json!(
         store
             .task_history(task.id.clone())?
@@ -589,7 +620,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
         if let Some(name) = arg.strip_prefix("--") {
             let key = name.replace('-', "_");
             match key.as_str() {
-                "all" | "top" | "yes" | "archived" => {
+                "all" | "top" | "yes" | "archived" | "default" => {
                     options.insert(key, json!(true));
                 }
                 "no_due" => {
@@ -635,6 +666,23 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
         "help" | "--help" | "-h" => return Ok(Command::Help),
         "mcp" => return Ok(Command::Mcp),
         "projects" => "list_projects",
+        "sync" => {
+            if let Some(project) = positional.first() {
+                options.insert("project".into(), json!(project));
+            }
+            "sync_github"
+        }
+        "repos" => {
+            need(1, "repos PROJECT")?;
+            options.insert("project".into(), json!(positional[0]));
+            "github_repos"
+        }
+        "link" | "unlink" => {
+            need(2, "link PROJECT owner/name [--default] or unlink PROJECT owner/name")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("repo".into(), json!(positional[1]));
+            if command == "link" { "link_github_repo" } else { "unlink_github_repo" }
+        }
         "tasks" => {
             need(1, "tasks <PROJECT> [--status S] [--label L] [--module M] [--all]")?;
             options.insert("project".into(), json!(positional[0]));
@@ -910,6 +958,19 @@ mod tests {
             parse_command(&argv("delete|WEB-1|--yes")).unwrap(),
             Command::Tool("delete_task", json!({ "id": "WEB-1" }))
         );
+        assert_eq!(parse_command(&argv("sync|WEB")).unwrap(), Command::Tool("sync_github", json!({"project": "WEB"})));
+        assert_eq!(
+            parse_command(&argv("repos|WEB")).unwrap(),
+            Command::Tool("github_repos", json!({"project": "WEB"}))
+        );
+        assert_eq!(
+            parse_command(&argv("link|WEB|owner/name|--default")).unwrap(),
+            Command::Tool("link_github_repo", json!({"project": "WEB", "repo": "owner/name", "default": true}))
+        );
+        assert_eq!(
+            parse_command(&argv("unlink|WEB|owner/name")).unwrap(),
+            Command::Tool("unlink_github_repo", json!({"project": "WEB", "repo": "owner/name"}))
+        );
         assert!(parse_command(&argv("add|WEB")).is_err());
         assert!(parse_command(&argv("edit|WEB-1|--title")).is_err());
         assert!(parse_command(&argv("frobnicate")).is_err());
@@ -936,7 +997,8 @@ mod tests {
                 "create_task",
                 "update_task",
                 "archive_task",
-                "restore_task"
+                "restore_task",
+                "sync_github"
             ]
         );
 

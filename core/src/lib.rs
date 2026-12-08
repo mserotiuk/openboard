@@ -5,6 +5,7 @@ pub mod cli;
 mod db;
 mod error;
 pub mod ffi;
+mod github;
 mod model;
 pub mod previous;
 mod search;
@@ -12,6 +13,7 @@ mod store;
 mod transfer;
 
 pub use error::CoreError;
+pub use github::{GitHubComment, GitHubRepo, GitHubSyncResult, GitHubTask};
 pub use model::{
     Cycle, Lane, Module, NewProject, Pin, PinKind, Priority, Project, TaskChange, TaskItem, TaskKind, TaskLabel,
     TaskStatus, ThemeMode,

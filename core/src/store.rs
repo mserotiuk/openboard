@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
@@ -19,6 +20,8 @@ pub const IN_MEMORY: &str = ":memory:";
 pub struct ProjectStore {
     connection: Mutex<Connection>,
     search_index: Mutex<SearchIndex>,
+    github_lock: Mutex<()>,
+    github_lock_path: Option<PathBuf>,
 }
 
 #[uniffi::export]
@@ -34,7 +37,19 @@ impl ProjectStore {
             Connection::open(&path)?
         };
         db::prepare(&connection)?;
-        Ok(Arc::new(Self { connection: Mutex::new(connection), search_index: Mutex::default() }))
+        let github_lock_path = if path == IN_MEMORY {
+            None
+        } else {
+            let mut lock_path = std::fs::canonicalize(&path)?.into_os_string();
+            lock_path.push(".github-sync.lock");
+            Some(lock_path.into())
+        };
+        Ok(Arc::new(Self {
+            connection: Mutex::new(connection),
+            search_index: Mutex::default(),
+            github_lock: Mutex::default(),
+            github_lock_path,
+        }))
     }
 
     pub fn projects(&self, include_archived: bool) -> Result<Vec<Project>, CoreError> {
@@ -655,12 +670,31 @@ impl ProjectStore {
     }
 
     pub fn import_json(&self, json: String, mode: ImportMode) -> Result<ImportSummary, CoreError> {
+        let _sync = self.github_lock()?;
         transfer::import(&mut self.connection(), &json, mode)
     }
 }
 
 impl ProjectStore {
-    fn connection(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn github_lock(&self) -> Result<(MutexGuard<'_, ()>, Option<File>), CoreError> {
+        let busy = || CoreError::invalid("GitHub sync is already running for this store.");
+        let guard = self.github_lock.try_lock().map_err(|_| busy())?;
+        let file = self
+            .github_lock_path
+            .as_ref()
+            .map(|path| {
+                let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+                match file.try_lock() {
+                    Ok(()) => Ok(file),
+                    Err(TryLockError::WouldBlock) => Err(busy()),
+                    Err(TryLockError::Error(error)) => Err(error.into()),
+                }
+            })
+            .transpose()?;
+        Ok((guard, file))
+    }
+
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }

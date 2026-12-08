@@ -208,6 +208,15 @@ fn dispatch(store: &ProjectStore, method: &str, args: &Value) -> Result<Result<V
         "restore_task" => to_json(store.restore_task(a.get("id")?)),
         "archived_tasks" => to_json(store.archived_tasks(a.get("project_id")?)),
         "task_history" => to_json(store.task_history(a.get("task_id")?)),
+        "github_repos" => to_json(store.github_repos(a.get("project_id")?)),
+        "link_github_repo" => {
+            to_json(store.link_github_repo(a.get("project_id")?, a.get("repo")?, a.get("make_default")?))
+        }
+        "set_default_github_repo" => to_json(store.set_default_github_repo(a.get("project_id")?, a.get("repo")?)),
+        "unlink_github_repo" => to_json(store.unlink_github_repo(a.get("project_id")?, a.get("repo")?)),
+        "github_task" => to_json(store.github_task(a.get("task_id")?)),
+        "set_task_github_repo" => to_json(store.set_task_github_repo(a.get("task_id")?, a.get("repo")?)),
+        "sync_github" => to_json(store.sync_github(a.get("project_id")?)),
 
         "search" => to_json(store.search(a.get("query")?, a.get("limit")?)),
         "search_tasks" => to_json(store.search_tasks(a.get("query")?, a.get("limit")?)),
@@ -328,6 +337,18 @@ mod tests {
         let fresh = self::store();
         let summary = ok(call(&fresh, "import_json", &json!({ "json": exported, "mode": "replace" })));
         assert_eq!(summary, json!({ "projects": 1, "tasks": 1 }));
+    }
+
+    #[test]
+    fn exposes_github_reads_and_sync_without_requiring_gh_for_an_unlinked_store() {
+        let store = store();
+        let project = store.create_project("GitHub".into()).unwrap();
+        assert_eq!(ok(call(&store, "github_repos", &json!({"project_id": project.id}))), json!([]));
+        assert_eq!(ok(call(&store, "sync_github", &json!({"project_id": project.id}))), json!([]));
+        assert_eq!(
+            call(&store, "unlink_github_repo", &json!({"project_id": project.id, "repo": "owner/name"}))["error"]["kind"],
+            "invalid_input"
+        );
     }
 
     #[test]

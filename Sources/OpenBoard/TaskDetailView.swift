@@ -94,6 +94,62 @@ struct TaskDetailView: View {
         }
     }
 
+    private var showsGitHub: Bool {
+        !model.githubRepos(in: task.projectId).isEmpty || model.githubDetails(of: task)?.repo != nil
+    }
+
+    private var gitHubRepository: some View {
+        let repos = model.githubRepos(in: task.projectId)
+        let details = model.githubDetails(of: task)
+        let selected = details?.repo
+        return PropertyRow("GitHub", symbol: "arrow.triangle.branch", isLast: true, wraps: true) {
+            GlassPicker("GitHub Repository", selection: Binding(
+                get: { selected }, set: { model.setGitHubRepo($0, for: task) }
+            )) {
+                Text("Local only").tag(String?.none)
+                ForEach(repos, id: \.repo) { repo in Text(repo.repo).tag(Optional(repo.repo)) }
+                if let selected, !repos.contains(where: { $0.repo == selected }) {
+                    Text("\(selected) (unlinked)").tag(Optional(selected))
+                }
+            } current: {
+                Text(selected ?? "Local only")
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(selected ?? "Stored only in OpenBoard")
+            }
+            .disabled(model.isSyncingGitHub)
+            if let url = model.issueURL(of: task), let number = details?.number {
+                Link("#\(number)", destination: url)
+                    .help("Open issue #\(number) in GitHub")
+            }
+        }
+        .foregroundStyle(Color(nsColor: .labelColor))
+    }
+
+    private func gitHubComments(_ comments: [GitHubComment]) -> some View {
+        GlassGroup {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("GitHub Comments").font(.subheadline.weight(.semibold))
+                ForEach(comments, id: \.id) { comment in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(comment.author).fontWeight(.semibold)
+                            Spacer()
+                            if let date = ISO8601DateFormatter().date(from: comment.createdAt) {
+                                Text(date, style: .date).foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                            }
+                        }
+                        .font(.caption)
+                        Text(verbatim: comment.body).font(.callout).textSelection(.enabled)
+                    }
+                }
+            }
+            .padding(12)
+            .foregroundStyle(Color(nsColor: .labelColor))
+        }
+    }
+
     private static let top = "top"
     private static let titleFont = NSFont.systemFont(
         ofSize: NSFont.preferredFont(forTextStyle: .title3).pointSize, weight: .semibold
@@ -149,7 +205,7 @@ struct TaskDetailView: View {
                         PropertyRow("Due date", symbol: "calendar") {
                             GlassDatePicker(day: $draft.dueDate)
                         }
-                        PropertyRow("Module", symbol: "shippingbox", isLast: true) {
+                        PropertyRow("Module", symbol: "shippingbox", isLast: !showsGitHub) {
                             let modules = model.modules(forProject: task.projectId)
                             GlassPicker("Module", selection: $draft.moduleId) {
                                 Text("None").tag(String?.none)
@@ -158,6 +214,7 @@ struct TaskDetailView: View {
                                 Text(modules.first { $0.id == draft.moduleId }?.name ?? "None")
                             }
                         }
+                        if showsGitHub { gitHubRepository }
                     }
                 }
 
@@ -177,6 +234,10 @@ struct TaskDetailView: View {
                         .frame(minHeight: 150)
                     }
                     .padding(12)
+                }
+
+                if let comments = model.githubDetails(of: task)?.comments, !comments.isEmpty {
+                    gitHubComments(comments)
                 }
 
                 GlassGroup {
@@ -349,6 +410,7 @@ private struct ChangeRow: View {
 
     private var symbol: String {
         switch change.field {
+        case let field where field.hasPrefix("GitHub:"): "arrow.triangle.branch"
         case "created": "plus.circle"
         case "title": "textformat"
         case "notes": "text.alignleft"
@@ -406,7 +468,8 @@ private struct ChangeRow: View {
 
     private func value(_ text: String, isOld: Bool) -> some View {
         Text(text.isEmpty ? "None" : text)
-            .lineLimit(change.field == "notes" ? 4 : 2)
+            .lineLimit(change.field.hasPrefix("GitHub:") ? nil : (change.field == "notes" ? 4 : 2))
+            .textSelection(.enabled)
             .foregroundStyle(isOld ? .secondary : .primary)
             .strikethrough(isOld && !text.isEmpty, color: .secondary)
             .italic(text.isEmpty)

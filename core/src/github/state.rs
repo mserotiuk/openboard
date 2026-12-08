@@ -460,7 +460,7 @@ pub(crate) fn import(connection: &Connection, data: Export) -> Result<(), CoreEr
         {
             return Err(CoreError::import("An invalid GitHub issue link was found in the export."));
         }
-        // An older pending export must keep an issue created for this task and repo since export.
+        // Keep the more advanced binding when importing a task for the same project and repo.
         connection.execute(
             "INSERT INTO github_task(task_id,project_id,repo,number,snapshot,attempted,missing,comments,title_at,notes_at,closed_at,labels_at,milestone_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
@@ -468,7 +468,8 @@ pub(crate) fn import(connection: &Connection, data: Export) -> Result<(), CoreEr
                  snapshot=excluded.snapshot, attempted=excluded.attempted, missing=excluded.missing,
                  comments=excluded.comments, title_at=excluded.title_at, notes_at=excluded.notes_at, closed_at=excluded.closed_at,
                  labels_at=excluded.labels_at, milestone_at=excluded.milestone_at
-             WHERE excluded.number IS NOT NULL OR github_task.number IS NULL
+             WHERE excluded.number IS NOT NULL
+                OR (github_task.number IS NULL AND (excluded.attempted OR NOT github_task.attempted))
                 OR github_task.repo != excluded.repo OR github_task.project_id != excluded.project_id",
             params![binding.task_id, binding.project_id, repo, binding.number, binding.snapshot.as_ref().map(encode).transpose()?,
                 binding.attempted, binding.missing, encode(&binding.comments)?, binding.times.title, binding.times.notes,

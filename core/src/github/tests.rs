@@ -425,6 +425,21 @@ fn merging_a_pending_export_preserves_an_established_binding_for_that_repo() {
 }
 
 #[test]
+fn merging_a_pre_attempt_export_still_recovers_a_lost_post_reply() {
+    let (store, project, mut github) = setup();
+    let task = add_local(&store, &project, "Create once");
+    let pending = store.export_json().unwrap();
+    github.lose_create_response = true;
+    assert_eq!(store.sync_with(None, &mut github).unwrap()[0].error.as_deref(), Some("Lost response after creation"));
+
+    store.import_json(pending, crate::ImportMode::Merge).unwrap();
+    sync(&store, &mut github);
+    assert_eq!(github.repos[FIRST].issues.len(), 1);
+    assert_eq!(store.tasks(project).unwrap().len(), 1);
+    assert_eq!(store.github_task(task.id).unwrap().number, Some(1));
+}
+
+#[test]
 fn saving_priority_from_a_stale_editor_preserves_pulled_notes() {
     let (store, project, mut github) = setup();
     let task = add_local(&store, &project, "Edit priority");

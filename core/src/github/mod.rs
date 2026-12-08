@@ -121,6 +121,29 @@ struct Times {
     milestone: i64,
 }
 
+impl Times {
+    fn with_fallback(mut self, updated: i64) -> Self {
+        for time in [&mut self.title, &mut self.notes, &mut self.closed, &mut self.labels, &mut self.milestone] {
+            // A newer timeline event may have arrived after the REST issue was read.
+            if *time == 0 || *time > updated {
+                *time = updated;
+            }
+        }
+        self
+    }
+
+    fn at(self, field: &str, updated: i64) -> i64 {
+        match field {
+            "title" | "title_at" => self.title,
+            "notes" | "notes_at" => self.notes,
+            "module" | "module_id" | "milestone_at" => self.milestone,
+            "labels" | "labels_at" => self.labels,
+            "lane_id" | "status" | "closed_at" | "completed_at" | "sort_order" => self.closed,
+            _ => updated,
+        }
+    }
+}
+
 struct IssueSummary {
     updated_at: String,
     comments: i64,
@@ -344,7 +367,16 @@ impl ProjectStore {
             let outcome = if let Some(id) = ids.get(&number) {
                 self.merge_issue(link, id, issue, remote, result)
             } else {
-                self.receive_new(link, issue, &mut bound, result).and_then(|recovered| {
+                // A fresh marked import can meet its source task later. Read the upstream
+                // revisions before opening the import transaction, just as for an existing task.
+                let known_marker = bound.iter().any(|binding| issue.marker.as_ref() == Some(&binding.task_id));
+                let times =
+                    if issue.marker.is_some() && !known_marker && !state::ignored(&self.connection(), link, issue)? {
+                        remote.field_times(&link.repo, issue).unwrap_or_default()
+                    } else {
+                        Times::default()
+                    };
+                self.receive_new(link, issue, &mut bound, times, result).and_then(|recovered| {
                     if let Some(id) = recovered {
                         self.merge_issue(link, &id, issue, remote, result)?;
                     }
@@ -405,6 +437,7 @@ impl ProjectStore {
         link: &GitHubRepo,
         issue: &Issue,
         bindings: &mut [state::Binding],
+        times: Times,
         result: &mut GitHubSyncResult,
     ) -> Result<Option<String>, CoreError> {
         let mut connection = self.connection();
@@ -511,20 +544,27 @@ impl ProjectStore {
                 tbl='project' AND k=json_array(?2) AND f='alive') WHERE id=?1",
                 params![task.id, link.project_id],
             )?;
-            let tick = observed.saturating_mul(1000).max(1);
-            transaction
-                .execute("UPDATE peer_cell SET tick=?1 WHERE seq>?2 AND tbl!='project'", params![tick, start])?;
+            let clocks = times.with_fallback(observed);
             if free_marker.is_some() {
+                transaction.execute("UPDATE github_task SET title_at=?2,notes_at=?3,closed_at=?4,labels_at=?5,milestone_at=?6 WHERE task_id=?1",
+                    params![task.id,clocks.title,clocks.notes,clocks.closed,clocks.labels,clocks.milestone])?;
+            }
+            crate::peer::pull::stamp(&transaction, start, |field| clocks.at(field, observed))?;
+            if free_marker.is_some() {
+                crate::peer::pull::observe_import(&transaction, &task.id)?;
                 super::transfer::set_import_owner(&transaction, &task.id, UNASSIGNED)?;
                 // GitHub cannot supply these board fields. Their placeholders
                 // must yield to the originating task even after a later issue edit.
                 transaction.execute(
                     "UPDATE peer_cell SET tick=1,writer=?2 WHERE tbl='task' AND k=json_array(?1)
-                    AND f NOT IN ('title','notes','lane_id','status','module_id')",
+                    AND f NOT IN ('title','notes','status','module_id')",
                     params![task.id, UNASSIGNED],
                 )?;
             }
-            transaction.execute("UPDATE peer_clock SET tick=MAX(tick,?1)", [tick])?;
+            transaction.execute(
+                "UPDATE peer_clock SET tick=max(tick,coalesce((SELECT max(tick) FROM peer_cell WHERE seq>?1),0))",
+                [start],
+            )?;
             None
         };
         transaction.commit()?;
@@ -540,13 +580,8 @@ impl ProjectStore {
         remote: &mut impl Transport,
         result: &mut GitHubSyncResult,
     ) -> Result<(), CoreError> {
-        let clocks = {
-            let connection = self.connection();
-            let at = state::timestamp(&connection, &issue.updated_at)?;
-            Times { title: at, notes: at, closed: at, labels: at, milestone: at }
-        };
-        let mut clocks = clocks;
-        let mut looked_up_times = false;
+        let updated = state::timestamp(&self.connection(), &issue.updated_at)?;
+        let mut revisions = None;
         let outgoing = loop {
             let mut connection = self.connection();
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -554,40 +589,27 @@ impl ProjectStore {
             let Some(base) = &binding.snapshot else { return Ok(()) };
             let task = db::task(&transaction, id)?;
             let local = state::fields(&transaction, &task)?;
-            let merged = merge(base, &local, &issue.fields, binding.times, clocks);
-            if !merged.conflicts.is_empty() && !looked_up_times {
+            if base != &issue.fields && revisions.is_none() {
+                // Resolve only actual upstream changes, outside the write transaction.
                 drop(transaction);
                 drop(connection);
-                clocks = remote.field_times(&link.repo, issue)?;
-                looked_up_times = true;
+                revisions = Some(remote.field_times(&link.repo, issue).unwrap_or_default().with_fallback(updated));
                 continue;
             }
+            let clocks = revisions.unwrap_or_default();
+            let merged = merge(base, &local, &issue.fields, binding.times, clocks);
+            let revision = IssueRevision { repo: &link.repo, issue, clocks };
             if merged.fields != local {
-                let at = state::timestamp(&transaction, &issue.updated_at)?;
-                crate::peer::pull::apply(&transaction, id, at, || {
-                    apply_fields(&transaction, &task, &local, &merged.fields)?;
-                    // Keep GitHub's own per-field clocks consistent with the peer feed.
-                    transaction.execute(
-                        "UPDATE github_task SET
-                    title_at=CASE WHEN ?2 THEN ?7 ELSE title_at END,notes_at=CASE WHEN ?3 THEN ?7 ELSE notes_at END,
-                    closed_at=CASE WHEN ?4 THEN ?7 ELSE closed_at END,labels_at=CASE WHEN ?5 THEN ?7 ELSE labels_at END,
-                    milestone_at=CASE WHEN ?6 THEN ?7 ELSE milestone_at END WHERE task_id=?1",
-                        params![
-                            id,
-                            local.title != merged.fields.title,
-                            local.notes != merged.fields.notes,
-                            local.closed != merged.fields.closed,
-                            local.labels != merged.fields.labels,
-                            local.milestone != merged.fields.milestone,
-                            at
-                        ],
-                    )?;
-                    Ok(())
-                })?;
+                crate::peer::pull::apply(
+                    &transaction,
+                    id,
+                    |field| clocks.at(field, updated),
+                    || apply_fields(&transaction, &task, &local, &merged.fields, &revision),
+                )?;
                 result.pulled += 1;
             }
             for (field, loser, winner) in &merged.conflicts {
-                record(&transaction, id, &format!("GitHub: {field} conflict"), loser, winner)?;
+                revision.record(&transaction, id, field, loser, winner, true)?;
             }
             result.conflicts += merged.conflicts.len() as u32;
             // Save what we actually observed on GitHub. If a PATCH fails, the difference between
@@ -921,36 +943,100 @@ fn last_order(connection: &Connection, lane: &str) -> Result<i64, CoreError> {
         .query_row("SELECT COALESCE(MAX(sort_order), 0)+1 FROM task WHERE lane_id=?1", [lane], |row| row.get(0))?)
 }
 
-fn apply_fields(connection: &Connection, task: &TaskItem, before: &Fields, after: &Fields) -> Result<(), CoreError> {
+struct IssueRevision<'a> {
+    repo: &'a str,
+    issue: &'a Issue,
+    clocks: Times,
+}
+
+impl IssueRevision<'_> {
+    fn record(
+        &self,
+        c: &Connection,
+        task: &str,
+        field: &str,
+        old: &str,
+        new: &str,
+        conflict: bool,
+    ) -> Result<(), CoreError> {
+        let at = self.clocks.at(field, 0);
+        // GitHub timestamps can have second precision. The new value distinguishes
+        // different edits in that second, and each conflict keeps its own loser.
+        let value = match field {
+            "status" => status_text(&self.issue.fields.closed),
+            "module" => milestone_text(&self.issue.fields.milestone),
+            "labels" => label_text(&self.issue.fields.labels),
+            "notes" => self.issue.fields.notes.clone(),
+            _ => self.issue.fields.title.clone(),
+        };
+        let key =
+            serde_json::to_string(&(self.repo, self.issue.number, field, at, value, conflict.then_some((old, new))))
+                .expect("history key serializes");
+        // Local history uses the same fixed-width clock prefix to order edits within one millisecond.
+        let event = format!("{:016x}-{}", at.saturating_mul(1000), remote_id(task, "github-field", &key));
+        let suffix = if conflict { " conflict" } else { "" };
+        c.execute(
+            "INSERT INTO task_change(event_id,task_id,at,field,old_value,new_value)
+            VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(event_id) DO NOTHING",
+            params![event, task, at.min(db::now_millis()), format!("GitHub: {field}{suffix}"), old, new],
+        )?;
+        Ok(())
+    }
+}
+
+fn apply_fields(
+    connection: &Connection,
+    task: &TaskItem,
+    before: &Fields,
+    after: &Fields,
+    revision: &IssueRevision,
+) -> Result<(), CoreError> {
+    let record = |field: &str, old: &str, new: &str| revision.record(connection, &task.id, field, old, new, false);
     let mut edited = task.clone();
     if before.title != after.title {
         edited.title = after.title.clone();
-        record(connection, &task.id, "GitHub: title", &before.title, &after.title)?;
+        record("title", &before.title, &after.title)?;
     }
     if before.notes != after.notes {
         edited.notes = after.notes.clone();
-        record(connection, &task.id, "GitHub: notes", &before.notes, &after.notes)?;
+        record("notes", &before.notes, &after.notes)?;
     }
     if before.closed != after.closed {
         let lane = lane_for(connection, &task.project_id, after.closed)?;
         edited.lane_id = lane.id.clone();
         edited.sort_order = last_order(connection, &lane.id)?;
         edited = edited.with_status(lane.status);
-        record(connection, &task.id, "GitHub: status", &db::lane(connection, &task.lane_id)?.name, &lane.name)?;
+        record("status", &db::lane(connection, &task.lane_id)?.name, &lane.name)?;
     }
     if before.milestone != after.milestone {
         edited.module_id = state::module_id(connection, &task.project_id, after.milestone.as_ref())?;
-        record(
-            connection,
-            &task.id,
-            "GitHub: module",
-            &milestone_text(&before.milestone),
-            &milestone_text(&after.milestone),
-        )?;
+        record("module", &milestone_text(&before.milestone), &milestone_text(&after.milestone))?;
     }
     if before.labels != after.labels {
         db::set_task_labels(connection, &task.id, &state::label_ids(connection, &task.project_id, &after.labels)?)?;
-        record(connection, &task.id, "GitHub: labels", &label_text(&before.labels), &label_text(&after.labels))?;
+        record("labels", &label_text(&before.labels), &label_text(&after.labels))?;
     }
-    db::upsert_task(connection, &edited)
+    db::upsert_task(connection, &edited)?;
+    // Local-edit triggers use the device clock. Replace it for exactly the fields pulled.
+    let times = revision.clocks;
+    connection.execute(
+        "UPDATE github_task SET
+         title_at=CASE WHEN ?2 THEN ?7 ELSE title_at END,notes_at=CASE WHEN ?3 THEN ?8 ELSE notes_at END,
+         closed_at=CASE WHEN ?4 THEN ?9 ELSE closed_at END,labels_at=CASE WHEN ?5 THEN ?10 ELSE labels_at END,
+         milestone_at=CASE WHEN ?6 THEN ?11 ELSE milestone_at END WHERE task_id=?1",
+        params![
+            task.id,
+            before.title != after.title,
+            before.notes != after.notes,
+            before.closed != after.closed,
+            before.labels != after.labels,
+            before.milestone != after.milestone,
+            times.title,
+            times.notes,
+            times.closed,
+            times.labels,
+            times.milestone
+        ],
+    )?;
+    Ok(())
 }

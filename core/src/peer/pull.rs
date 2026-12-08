@@ -21,10 +21,43 @@ pub(crate) fn migrate(c: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Stamp new cells (including label memberships and newly created definitions)
+/// before applying the causal floor to fields with an existing predecessor.
+pub(crate) fn stamp(c: &Connection, start: i64, revision_at: impl Fn(&str) -> i64) -> Result<(), CoreError> {
+    let mut changed =
+        c.prepare_cached("SELECT seq,tbl,f FROM peer_cell WHERE seq>?1 AND tbl NOT IN ('project','task_change')")?;
+    let mut update = c.prepare_cached("UPDATE peer_cell SET tick=?2 WHERE seq=?1")?;
+    let mut rows = changed.query([start])?;
+    while let Some(row) = rows.next()? {
+        let table: String = row.get(1)?;
+        let field: String = row.get(2)?;
+        let upstream = match table.as_str() {
+            "label" | "task_label" => "labels",
+            "module" => "module",
+            "lane" => "status",
+            _ => &field,
+        };
+        update.execute(params![row.get::<_, i64>(0)?, revision_at(upstream).saturating_mul(1000).max(1)])?;
+    }
+    Ok(())
+}
+
+/// A first import knows the upstream value but has no common field predecessor
+/// until the originating device arrives. Preserve a competing value in History.
+pub(crate) fn observe_import(c: &Connection, task: &str) -> Result<(), CoreError> {
+    c.execute(
+        "UPDATE peer_cell SET observation=json_object('at',tick/1000,'writer',writer,'tick',tick,
+        'before',NULL,'parent_tick',0,'parent_writer','')
+        WHERE tbl='task' AND k=json_array(?1) AND f IN ('title','notes','module_id')",
+        [task],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn apply(
     c: &Connection,
     id: &str,
-    at: i64,
+    revision_at: impl Fn(&str) -> i64,
     write: impl FnOnce() -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     // Capture only the affected task. Local edits keep the last observation on
@@ -49,17 +82,20 @@ pub(crate) fn apply(
         .collect::<Result<Vec<_>, _>>()?;
     let start = revision(c)?;
     write()?;
-    let tick = at.saturating_mul(1000).max(1);
-    // New membership and definition cells have no predecessor on this device.
-    c.execute("UPDATE peer_cell SET tick=?1 WHERE seq>?2 AND tbl!='task_change'", params![tick, start])?;
+    stamp(c, start, &revision_at)?;
     let mut stamp=c.prepare_cached("UPDATE peer_cell SET tick=max(?4,?5+1),
         observation=CASE WHEN tbl='task' AND f IN ('title','notes','lane_id','module_id') THEN
         json_object('at',?6,'writer',writer,'tick',max(?4,?5+1),'before',json(?7),'parent_tick',?5,'parent_writer',?8) END
         WHERE tbl=?1 AND k=?2 AND f=?3 AND seq>?9")?;
     for (table, key, field, old, parent_tick, parent_writer) in fields {
+        let at = revision_at(if table == "task_label" { "labels" } else { &field });
+        let tick = at.saturating_mul(1000).max(1);
         stamp.execute(params![table, key, field, tick, parent_tick, at, old, parent_writer, start])?;
     }
-    c.execute("UPDATE peer_clock SET tick=max(tick,?1)", [tick])?;
+    c.execute(
+        "UPDATE peer_clock SET tick=max(tick,coalesce((SELECT max(tick) FROM peer_cell WHERE seq>?1),0))",
+        [start],
+    )?;
     Ok(())
 }
 
@@ -103,7 +139,7 @@ pub(super) fn conflict(c: &Connection, incoming: &Cell, key: &str) -> Result<Opt
         _ => return Ok(None),
     };
     let o = observed.observation.as_ref().expect("identified upstream field");
-    if local.value == o.before
+    if (o.parent_tick > 0 && local.value == o.before && local.tick <= o.parent_tick)
         || (local.writer == o.parent_writer && local.tick <= o.parent_tick)
         || local
             .observation
@@ -117,7 +153,7 @@ pub(super) fn conflict(c: &Connection, incoming: &Cell, key: &str) -> Result<Opt
     } else {
         (local, observed)
     };
-    let identity = serde_json::to_vec(&(key, &incoming.field, loser.tick, &loser.writer, winner.tick, &winner.writer))
+    let identity = serde_json::to_vec(&(key, &incoming.field, o.at, &observed.value, local.tick, &local.writer))
         .map_err(invalid)?;
     Ok(Some(Conflict {
         id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, &identity).to_string(),

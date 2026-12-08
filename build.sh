@@ -4,6 +4,7 @@
 #
 # Usage: ./build.sh            release build, install
 #        ./build.sh --test-tools  include sample data, snapshots and the peer probe
+#        OPENBOARD_BUILD_OUTPUT=/tmp/probe ./build.sh --test-tools   copy the executable here and skip installation
 #        ./build.sh --debug    debug Swift build, install
 #        ./build.sh --open     install, then restart the app
 #        ./build.sh --dmg      install, then write dist/OpenBoard-<version>.dmg
@@ -92,6 +93,12 @@ grep -E "warning:" "$build_log" | grep -v -e "OpenBoardCore/OpenBoardCore.swift"
 rm -f "$build_log"
 stale=$(find Sources -name '*.swift' -newer "$bin" | head -1)
 [[ -z "$stale" ]] || { echo "build failed: binary is older than $stale"; exit 1; }
+
+if [[ -n "${OPENBOARD_BUILD_OUTPUT:-}" ]]; then
+  cp "$bin" "$OPENBOARD_BUILD_OUTPUT"
+  echo "built $OPENBOARD_BUILD_OUTPUT"
+  exit 0
+fi
 
 # The icon style and look chosen in Settings › Icon, unless APP_ICON and APP_ICON_LOOK name them.
 icon_style=${APP_ICON:-$(defaults read com.igorsyrbu.openboard appIcon 2>/dev/null || echo columns)}

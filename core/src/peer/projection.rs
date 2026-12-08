@@ -22,6 +22,13 @@ fn project(c: &Connection, t: &Table) -> Result<(), CoreError> {
         pivot.push(format!("json_extract(MAX(CASE WHEN f='{col}' THEN v END),'$') AS {col}"));
     }
     pivot.push("MAX(CASE WHEN f='is_default' THEN tick ELSE 0 END) AS default_tick".into());
+    if name == "task" {
+        // A marked issue supplies open/closed independently of its provisional lane.
+        pivot.push(
+            "(MAX(CASE WHEN f='status' THEN tick END) > MAX(CASE WHEN f='lane_id' THEN tick END)) AS newer_state"
+                .into(),
+        );
+    }
     let keys = if name == "github_task" { "task_id".into() } else { t.keys.join(",") };
     c.execute_batch(&format!(
         "CREATE TEMP TABLE peer_stage AS SELECT {} FROM peer_cell WHERE tbl='{name}' GROUP BY k
@@ -79,6 +86,10 @@ fn project(c: &Connection, t: &Table) -> Result<(), CoreError> {
             FROM ranked WHERE same>1)
             UPDATE peer_stage SET number=(SELECT assigned FROM collisions WHERE collisions.id=peer_stage.id)
             WHERE id IN (SELECT id FROM collisions);
+            UPDATE peer_stage SET lane_id=coalesce((
+                SELECT l.id FROM lane l WHERE l.project_id=peer_stage.project_id AND (l.status='done')=(peer_stage.status='done')
+                ORDER BY (l.status='todo') DESC,l.sort_order,l.id LIMIT 1),lane_id)
+            WHERE newer_state AND (status='done')!=(SELECT status='done' FROM lane WHERE id=peer_stage.lane_id);
             UPDATE peer_stage SET status=(SELECT status FROM lane WHERE lane.id=peer_stage.lane_id);
             UPDATE peer_stage SET completed_at=CASE WHEN status='done' THEN coalesce(completed_at,created_at) END;",
         )?,

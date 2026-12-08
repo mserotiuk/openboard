@@ -33,6 +33,7 @@ struct FakeGitHub {
     offline: bool,
     lose_create_response: bool,
     cursors: Vec<(String, Option<String>)>,
+    field_time_reads: usize,
 }
 
 #[derive(Default)]
@@ -118,6 +119,7 @@ impl Transport for FakeGitHub {
     }
 
     fn field_times(&mut self, repo: &str, issue: &Issue) -> Result<Times, CoreError> {
+        self.field_time_reads += 1;
         Ok(self.repos[repo].times.get(&issue.number).copied().unwrap_or_default())
     }
 
@@ -610,9 +612,9 @@ fn replacing_from_a_pre_post_backup_cannot_issue_another_post() {
 }
 
 #[test]
-fn older_github_pull_and_later_offline_edit_keep_the_winner_and_one_conflict() {
+fn later_github_label_does_not_override_an_offline_title() {
     use crate::peer::tests::send;
-    for phone_first in [true, false] {
+    for (phone_first, timeline) in [(true, true), (false, true), (true, false), (false, false)] {
         let (mac, p, mut gh) = setup();
         let phone = ProjectStore::open(":memory:".into()).unwrap();
         let repo = gh.repos.get_mut(FIRST).unwrap();
@@ -628,10 +630,26 @@ fn older_github_pull_and_later_offline_edit_keep_the_winner_and_one_conflict() {
         task.title = "Later Mac edit".into();
         mac.update_task(task).unwrap();
         let local_time = state::binding(&mac.connection(), &id).unwrap().unwrap().times.title;
+        let repo = gh.repos.get_mut(FIRST).unwrap();
+        let issue = repo.issues.get_mut(&1).unwrap();
+        issue.fields.labels.clear();
+        issue.updated_at = "2099-01-01T10:00:00Z".into();
+        let title_at = state::timestamp(&mac.connection(), "2000-01-01T10:01:00Z").unwrap();
+        let labels_at = state::timestamp(&mac.connection(), &issue.updated_at).unwrap();
+        if timeline {
+            repo.times.insert(1, Times { title: title_at, labels: labels_at, ..Times::default() });
+        }
+        let (winner, loser, winning_time, remote_title_time) = if timeline {
+            ("Later Mac edit", "GitHub edit", local_time, title_at)
+        } else {
+            ("GitHub edit", "Later Mac edit", labels_at, labels_at)
+        };
         // Pull the earlier edit after the Mac has written, even on a clock well ahead of it.
         phone.connection().execute("UPDATE peer_clock SET tick=?1", [db::now_millis() * 1000 + 60_000_000]).unwrap();
         sync(&phone, &mut gh);
         assert_eq!(phone.tasks(p.clone()).unwrap()[0].title, "GitHub edit");
+        let binding = state::binding(&phone.connection(), &id).unwrap().unwrap();
+        assert_eq!((binding.times.title, binding.times.labels), (remote_title_time, labels_at));
         if phone_first {
             send(&phone, &mac)
         } else {
@@ -641,15 +659,15 @@ fn older_github_pull_and_later_offline_edit_keep_the_winner_and_one_conflict() {
         send(&mac, &phone);
         send(&phone, &mac);
         for s in [&mac, &phone] {
-            assert_eq!(s.tasks(p.clone()).unwrap()[0].title, "Later Mac edit");
-            assert_eq!(state::binding(&s.connection(), &id).unwrap().unwrap().times.title, local_time);
+            assert_eq!(s.tasks(p.clone()).unwrap()[0].title, winner);
+            assert_eq!(state::binding(&s.connection(), &id).unwrap().unwrap().times.title, winning_time);
             let h = s.task_history(id.clone()).unwrap();
             let conflicts: Vec<_> = h.iter().filter(|c| c.field == "GitHub: title conflict").collect();
             assert_eq!(conflicts.len(), 1);
-            assert_eq!((&*conflicts[0].old_value, &*conflicts[0].new_value), ("GitHub edit", "Later Mac edit"));
+            assert_eq!((&*conflicts[0].old_value, &*conflicts[0].new_value), (loser, winner));
         }
         sync(&phone, &mut gh);
-        assert_eq!(gh.repos[FIRST].issues[&1].fields.title, "Later Mac edit");
+        assert_eq!(gh.repos[FIRST].issues[&1].fields.title, winner);
     }
 }
 
@@ -707,4 +725,83 @@ fn fresh_link_imports_marked_issue_and_converges_with_its_source() {
         assert_eq!(tasks[0].priority, Priority::High);
     }
     assert_eq!(gh.repos[FIRST].next_number, 1);
+}
+
+#[test]
+fn marked_issue_preserves_the_source_lane_within_the_github_state() {
+    use crate::peer::tests::send;
+    for (closed, offline_close) in [(false, false), (true, false), (false, true)] {
+        let (mac, p, mut gh) = setup();
+        let phone = ProjectStore::open(":memory:".into()).unwrap();
+        send(&mac, &phone);
+        let task = add_local(&mac, &p, "On the board");
+        let doing = mac.lanes(p.clone()).unwrap().into_iter().find(|l| l.status == TaskStatus::Doing).unwrap();
+        mac.move_task(task.id.clone(), doing.id.clone(), 0).unwrap();
+        sync(&mac, &mut gh);
+        if offline_close {
+            let done = mac.lanes(p.clone()).unwrap().into_iter().find(|l| l.status == TaskStatus::Done).unwrap();
+            mac.move_task(task.id.clone(), done.id, 0).unwrap();
+            // The newer issue-wide update below is unrelated to the original open state.
+            let original = state::timestamp(&mac.connection(), "2000-01-01T10:00:00Z").unwrap();
+            gh.repos.get_mut(FIRST).unwrap().times.insert(1, Times { closed: original, ..Times::default() });
+        }
+        if !closed && !offline_close {
+            let repo = gh.repos.get_mut(FIRST).unwrap();
+            let title_at = state::timestamp(&mac.connection(), "2000-01-02T10:00:00Z").unwrap();
+            repo.times.insert(1, Times { title: title_at, ..Times::default() });
+            repo.issues.get_mut(&1).unwrap().fields.title = "Upstream title".into();
+            let mut local = mac.tasks(p.clone()).unwrap().remove(0);
+            local.title = "Later local title".into();
+            mac.update_task(local).unwrap();
+        }
+        let issue = gh.repos.get_mut(FIRST).unwrap().issues.get_mut(&1).unwrap();
+        issue.fields.closed = closed;
+        issue.updated_at = "2099-01-01T10:00:00Z".into();
+        sync(&phone, &mut gh);
+        send(&phone, &mac);
+        send(&mac, &phone);
+        for store in [&mac, &phone] {
+            let t = store.tasks(p.clone()).unwrap().remove(0);
+            if closed || offline_close {
+                assert_eq!(t.status, TaskStatus::Done);
+            } else {
+                assert_eq!(t.lane_id, doing.id);
+                assert_eq!(t.title, "Later local title");
+                assert!(
+                    store
+                        .task_history(t.id)
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.field == "GitHub: title conflict" && e.old_value == "Upstream title")
+                );
+            }
+        }
+        sync(&mac, &mut gh);
+        assert_eq!(gh.repos[FIRST].issues[&1].fields.closed, closed || offline_close);
+    }
+}
+
+#[test]
+fn independent_pulls_of_one_field_revision_leave_one_history_entry() {
+    use crate::peer::tests::send;
+    let (a, p, mut gh) = setup();
+    let b = ProjectStore::open(":memory:".into()).unwrap();
+    gh.repos.get_mut(FIRST).unwrap().add(remote_fields("Base"), None);
+    sync(&a, &mut gh);
+    send(&a, &b);
+    let issue = gh.repos.get_mut(FIRST).unwrap().issues.get_mut(&1).unwrap();
+    issue.fields.title = "Renamed".into();
+    issue.updated_at = "2099-01-01T10:00:00Z".into();
+    sync(&a, &mut gh);
+    sync(&b, &mut gh);
+    assert_eq!(gh.field_time_reads, 2);
+    sync(&b, &mut gh);
+    assert_eq!(gh.field_time_reads, 2, "unchanged fields require no timeline query");
+    send(&a, &b);
+    send(&b, &a);
+    for store in [&a, &b] {
+        let task = store.tasks(p.clone()).unwrap().remove(0);
+        let history = store.task_history(task.id).unwrap();
+        assert_eq!(history.iter().filter(|e| e.field == "GitHub: title" && e.new_value == "Renamed").count(), 1);
+    }
 }

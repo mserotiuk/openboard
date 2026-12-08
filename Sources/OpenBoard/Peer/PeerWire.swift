@@ -16,13 +16,27 @@ nonisolated enum PeerAddress {
         return bytes[0] == 100 && (64...127).contains(bytes[1])
     }
 
-    static func listenerAddress(_ address: String, on interface: String) -> Bool {
-        let suffix = interface.dropFirst(4)
-        return interface.hasPrefix("utun") && !suffix.isEmpty &&
-            suffix.utf8.allSatisfy { (48...57).contains($0) } && allowed(address)
-    }
-
     static func local() throws -> String {
+        #if os(macOS)
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let candidates = path.split(separator: ":").filter { $0.hasPrefix("/") }.map { "\($0)/tailscale" } +
+            ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+        guard let executable = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw PeerFailure.message("Install Tailscale to start the peer listener.")
+        }
+        let cli = Process()
+        cli.executableURL = URL(filePath: executable)
+        cli.arguments = ["ip", "-4"]
+        let output = Pipe()
+        cli.standardOutput = output
+        cli.standardError = FileHandle.nullDevice
+        try cli.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        cli.waitUntilExit()
+        let reported = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cli.terminationStatus == 0, allowed(reported) else {
+            throw PeerFailure.message("Connect to Tailscale so it can report this device’s tailnet IPv4 address.")
+        }
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0 else { throw PeerFailure.message("Could not read the network interfaces.") }
         defer { freeifaddrs(list) }
@@ -35,9 +49,12 @@ nonisolated enum PeerAddress {
             guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &buffer, socklen_t(buffer.count), nil, 0,
                               NI_NUMERICHOST) == 0 else { continue }
             let value = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            if listenerAddress(value, on: String(cString: current.pointee.ifa_name)) { return value }
+            if value == reported { return value }
         }
-        throw PeerFailure.message("Connect to Tailscale to start the listener.")
+        throw PeerFailure.message("The address reported by Tailscale is absent from the active interfaces.")
+        #else
+        throw PeerFailure.message("Use a Mac to listen for peer connections.")
+        #endif
     }
 }
 

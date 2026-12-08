@@ -357,7 +357,6 @@ impl Transport for Gh {
         let response: ClockResponse = self.graphql(&json!({
             "query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){
                 lastEditedAt
-                createdAt
                 title: timelineItems(last:1,itemTypes:[RENAMED_TITLE_EVENT]){nodes{... on RenamedTitleEvent{createdAt}}}
                 closed: timelineItems(last:1,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]){nodes{... on ClosedEvent{createdAt} ... on ReopenedEvent{createdAt}}}
                 labels: timelineItems(last:1,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{... on LabeledEvent{createdAt} ... on UnlabeledEvent{createdAt}}}
@@ -365,16 +364,17 @@ impl Transport for Gh {
             }}}",
             "variables": {"owner": owner, "name": name, "number": issue.number}
         }), false)?;
+        let updated_at = &issue.updated_at;
         let issue =
             response.data.repository.and_then(|repo| repo.issue).ok_or_else(|| {
                 CoreError::invalid("The issue moved while its changes were being read. Run sync again.")
             })?;
-        let ClockIssue { last_edited_at, created_at, title, closed, labels, milestone } = issue;
+        let ClockIssue { last_edited_at, title, closed, labels, milestone } = issue;
         let event_time =
-            |timeline: Timeline| timestamp_ms(timeline.nodes.first().map_or(&created_at, |node| &node.created_at));
+            |timeline: Timeline| timestamp_ms(timeline.nodes.first().map_or(updated_at, |node| &node.created_at));
         Ok(Times {
             title: event_time(title)?,
-            notes: timestamp_ms(last_edited_at.as_deref().unwrap_or(&created_at))?,
+            notes: timestamp_ms(last_edited_at.as_deref().unwrap_or(updated_at))?,
             closed: event_time(closed)?,
             labels: event_time(labels)?,
             milestone: event_time(milestone)?,
@@ -472,7 +472,6 @@ struct ClockRepo {
 #[serde(rename_all = "camelCase")]
 struct ClockIssue {
     last_edited_at: Option<String>,
-    created_at: String,
     title: Timeline,
     closed: Timeline,
     labels: Timeline,

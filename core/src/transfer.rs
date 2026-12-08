@@ -15,11 +15,11 @@ const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
 /// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
 /// version 9 GitHub sync state, and version 10 the fields sent with an unconfirmed issue creation.
-/// Version 11 preserves task creation authority and stable history event IDs.
+/// Version 11 preserves task creation authority and stable history event IDs. Version 12 keeps the GitHub field revisions.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]

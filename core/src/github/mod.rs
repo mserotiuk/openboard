@@ -103,6 +103,36 @@ struct Fields {
     milestone: Option<Milestone>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Snapshot {
+    #[serde(flatten)]
+    fields: Fields,
+    // Older snapshots start with an empty predecessor for each field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    field_revisions: BTreeMap<String, String>,
+}
+
+impl Snapshot {
+    fn observe(&mut self, next: &Fields) {
+        // Hash only values that the GitHub merge compares (label names and milestone title).
+        fn advance<T: Serialize + PartialEq>(revisions: &mut BTreeMap<String, String>, field: &str, from: &T, to: &T) {
+            if from != to {
+                let key = serde_json::to_string(&(revisions.get(field), from, to)).expect("fields serialize");
+                revisions.insert(field.into(), remote_id("github-field", field, &key));
+            }
+        }
+        let labels = |fields: &Fields| fields.labels.iter().map(|label| name_key(&label.name)).collect::<Vec<_>>();
+        let module = |fields: &Fields| fields.milestone.as_ref().map(|m| name_key(&m.title));
+        let revisions = &mut self.field_revisions;
+        advance(revisions, "title", &self.fields.title, &next.title);
+        advance(revisions, "notes", &self.fields.notes, &next.notes);
+        advance(revisions, "status", &self.fields.closed, &next.closed);
+        advance(revisions, "labels", &labels(&self.fields), &labels(next));
+        advance(revisions, "module", &module(&self.fields), &module(next));
+        self.fields = next.clone();
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Issue {
     number: i64,
@@ -469,7 +499,7 @@ impl ProjectStore {
         {
             // Preserve the POST as the base so edits after creation can merge in both directions.
             let fields = if let Some(fields) = &binding.snapshot {
-                fields.clone()
+                fields.fields.clone()
             } else {
                 // Older attempts have no saved payload. Pull differences into History.
                 let local = state::fields(&transaction, &db::task(&transaction, &binding.task_id)?)?;
@@ -586,10 +616,11 @@ impl ProjectStore {
             let mut connection = self.connection();
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(binding) = state::binding(&transaction, id)? else { return Ok(()) };
-            let Some(base) = &binding.snapshot else { return Ok(()) };
+            let Some(mut observed) = binding.snapshot else { return Ok(()) };
+            let changed = observed.fields != issue.fields;
             let task = db::task(&transaction, id)?;
             let local = state::fields(&transaction, &task)?;
-            if base != &issue.fields && revisions.is_none() {
+            if changed && revisions.is_none() {
                 // Resolve only actual upstream changes, outside the write transaction.
                 drop(transaction);
                 drop(connection);
@@ -597,8 +628,11 @@ impl ProjectStore {
                 continue;
             }
             let clocks = revisions.unwrap_or_default();
-            let merged = merge(base, &local, &issue.fields, binding.times, clocks);
-            let revision = IssueRevision { repo: &link.repo, issue, clocks };
+            let merged = merge(&observed.fields, &local, &issue.fields, binding.times, clocks);
+            if changed {
+                observed.observe(&issue.fields);
+            }
+            let revision = IssueRevision { repo: &link.repo, number: issue.number, observed: &observed, clocks };
             if merged.fields != local {
                 crate::peer::pull::apply(
                     &transaction,
@@ -614,8 +648,8 @@ impl ProjectStore {
             result.conflicts += merged.conflicts.len() as u32;
             // Save what we actually observed on GitHub. If a PATCH fails, the difference between
             // this base and the local fields remains dirty and can be retried.
-            if base != &issue.fields || binding.missing || merged.fields != issue.fields {
-                state::save_issue(&transaction, link, id, issue)?;
+            if changed || binding.missing || merged.fields != issue.fields {
+                state::save_snapshot(&transaction, link, id, issue.number, &observed)?;
             }
             transaction.commit()?;
             break (task.archived_at.is_none() && merged.fields != issue.fields).then_some(merged.fields);
@@ -642,7 +676,7 @@ impl ProjectStore {
                 Err(error) => return Err(error),
             }
         };
-        if &fields != base {
+        if fields != base.fields {
             let number = binding.number.expect("only bound issues can be updated");
             let issue = remote.issue(&link.repo, number)?;
             if issue.is_pull_request {
@@ -944,8 +978,9 @@ fn last_order(connection: &Connection, lane: &str) -> Result<i64, CoreError> {
 }
 
 struct IssueRevision<'a> {
+    observed: &'a Snapshot,
     repo: &'a str,
-    issue: &'a Issue,
+    number: i64,
     clocks: Times,
 }
 
@@ -960,20 +995,18 @@ impl IssueRevision<'_> {
         conflict: bool,
     ) -> Result<(), CoreError> {
         let at = self.clocks.at(field, 0);
-        // GitHub timestamps can have second precision. The new value distinguishes
-        // different edits in that second, and each conflict keeps its own loser.
-        let value = match field {
-            "status" => status_text(&self.issue.fields.closed),
-            "module" => milestone_text(&self.issue.fields.milestone),
-            "labels" => label_text(&self.issue.fields.labels),
-            "notes" => self.issue.fields.notes.clone(),
-            _ => self.issue.fields.title.clone(),
-        };
-        let key =
-            serde_json::to_string(&(self.repo, self.issue.number, field, at, value, conflict.then_some((old, new))))
-                .expect("history key serializes");
-        // Local history uses the same fixed-width clock prefix to order edits within one millisecond.
-        let event = format!("{:016x}-{}", at.saturating_mul(1000), remote_id(task, "github-field", &key));
+        // A field revision advances only when its upstream value changes. The
+        // predecessor distinguishes A→B→A→B and survives peer sync and export.
+        let key = serde_json::to_string(&(
+            self.repo,
+            self.number,
+            field,
+            &self.observed.field_revisions[field],
+            conflict.then_some((old, new)),
+        ))
+        .expect("history key serializes");
+        // Local edits later in the same millisecond sort above imported events.
+        let event = format!("0000000000000000-{}", remote_id(task, "github-field", &key));
         let suffix = if conflict { " conflict" } else { "" };
         c.execute(
             "INSERT INTO task_change(event_id,task_id,at,field,old_value,new_value)

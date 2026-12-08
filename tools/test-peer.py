@@ -37,12 +37,15 @@ with tempfile.TemporaryDirectory(prefix="openboard-peer-", dir="/tmp") as work:
     # Select an address absent from this machine so the refusal test is repeatable.
     addresses = set(subprocess.check_output(["/sbin/ifconfig"], text=True).split())
     absent = next(f"100.64.0.{i}" for i in range(1, 255) if f"100.64.0.{i}" not in addresses)
-    cli.write_text(f'#!/bin/sh\n[ "$*" = "ip -4" ] || exit 1\ntouch "{work}/cli-called"\necho {absent}\n')
+    cli.write_text(f'#!/bin/sh\n[ "$*" = "ip -4" ] || exit 1\n'
+                   f'if [ "$APP_PEER_PROBE" = stalled-cli ]; then echo $$ > "{work}/stalled-pid"; exec /bin/sleep 8; fi\n'
+                   f'touch "{work}/cli-called"\necho {absent}\n')
     cli.chmod(0o700)
 
     def environment(role):
         return {**os.environ, "APP_STORE": f"{work}/{role}.sqlite", "APP_PEER_PROBE": role, "PATH": work + os.pathsep + os.environ["PATH"]}
 
+    subprocess.run([app], env=environment("stalled-cli"), check=True, timeout=13)
     with subprocess.Popen([app], env=environment("server")) as server:
         try:
             deadline = time.monotonic() + 10

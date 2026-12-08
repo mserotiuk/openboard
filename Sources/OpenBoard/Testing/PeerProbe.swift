@@ -16,6 +16,34 @@ enum PeerProbe {
         let store = try ProjectStore.open(path: path)
         let service = try PeerService(path: path, test: true, loopback: true)
         switch role {
+        case "stalled-cli":
+            let listener = try PeerService(path: path, test: true)
+            let marker = dir.appending(path: "stalled-pid")
+            let clock = ContinuousClock()
+            for disable in [false, true] {
+                let start = clock.now
+                let lookup = Task { await listener.configure(enabled: true, name: "Deadline fixture") }
+                while !FileManager.default.fileExists(atPath: marker.path) {
+                    guard start.duration(to: clock.now) < .seconds(2) else { throw PeerFailure.message("CLI did not start.") }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                let requested = clock.now
+                _ = await listener.status()
+                if disable { await listener.configure(enabled: false, name: "Deadline fixture") }
+                guard requested.duration(to: clock.now) < .seconds(1) else {
+                    throw PeerFailure.message("Stalled CLI blocked peer status or disable.")
+                }
+                await lookup.value
+                let state = await listener.status()
+                guard start.duration(to: clock.now) < .seconds(5), state.address == nil,
+                      disable ? state.error == nil : state.error?.contains("timed out") == true else {
+                    throw PeerFailure.message("Missing bounded lookup or stale listener status.")
+                }
+                let pid = Int32(try String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
+                guard kill(pid, 0) == -1 && errno == ESRCH else { throw PeerFailure.message("Timed-out CLI is still running.") }
+                try FileManager.default.removeItem(at: marker)
+            }
+            print("Stalled CLI timed out and exited; status and disable remained responsive.")
         case "server":
             let project = try store.createProject(name: "Peer fixture")
             let lane = try store.lanes(projectId: project.id)[0]
@@ -61,7 +89,7 @@ enum PeerProbe {
                 throw PeerFailure.message("Address filter failed.")
             }
             // The test runner supplies a tailscale CLI reporting an address absent from this host.
-            if (try? PeerAddress.local()) != nil {
+            if (try? await PeerAddress.local()) != nil {
                 throw PeerFailure.message("Listener accepted an address that Tailscale did not report.")
             }
             print("Listener refused a tunnel address that Tailscale did not report.")

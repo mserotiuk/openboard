@@ -178,7 +178,7 @@ pub(super) struct Binding {
     pub repo: String,
     pub number: Option<i64>,
     /// The last synced fields, or the fields sent in an unconfirmed POST.
-    pub snapshot: Option<Fields>,
+    pub snapshot: Option<Snapshot>,
     pub attempted: bool,
     pub missing: bool,
     pub comments: Vec<GitHubComment>,
@@ -290,10 +290,24 @@ pub(super) fn save_issue(
     id: &str,
     issue: &Issue,
 ) -> Result<bool, CoreError> {
+    let mut snapshot = binding(connection, id)?
+        .and_then(|b| b.snapshot)
+        .unwrap_or_else(|| Snapshot { fields: issue.fields.clone(), field_revisions: BTreeMap::new() });
+    snapshot.observe(&issue.fields);
+    save_snapshot(connection, link, id, issue.number, &snapshot)
+}
+
+pub(super) fn save_snapshot(
+    connection: &Connection,
+    link: &GitHubRepo,
+    id: &str,
+    number: i64,
+    snapshot: &Snapshot,
+) -> Result<bool, CoreError> {
     Ok(connection.execute(
         "UPDATE github_task SET number=?4, snapshot=?5, attempted=0, missing=0
          WHERE task_id=?1 AND project_id=?2 AND repo=?3 AND (number IS NULL OR number=?4)",
-        params![id, link.project_id, link.repo, issue.number, encode(&issue.fields)?],
+        params![id, link.project_id, link.repo, number, encode(snapshot)?],
     )? != 0)
 }
 

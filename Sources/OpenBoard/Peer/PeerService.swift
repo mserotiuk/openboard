@@ -26,6 +26,7 @@ actor PeerService {
     private let test: Bool
     private var testKeys: [String: Data] = [:]
     private var devices: [PairedDevice]
+    private var lookupID: UUID?
     private var listener: NWListener?
     private var sockets: [UUID: NWConnection] = [:]
     private var subscriptions: [String: UUID] = [:]
@@ -69,10 +70,11 @@ actor PeerService {
                    error: problem, devices: devices)
     }
 
-    func configure(enabled: Bool, name: String, listen: Bool = true) {
+    func configure(enabled: Bool, name: String, listen: Bool = true) async {
         self.name = name.isEmpty ? "OpenBoard" : String(name.prefix(100))
         self.enabled = enabled
         listenWhenEnabled = listen
+        if !enabled || !listen { lookupID = nil }
         if !enabled {
             listener?.cancel()
             listener = nil
@@ -84,9 +86,13 @@ actor PeerService {
             problem = nil
             return
         }
-        guard listen, listener == nil else { return }
+        guard listen, listener == nil, lookupID == nil else { return }
+        let ticket = UUID()
+        lookupID = ticket
+        defer { if lookupID == ticket { lookupID = nil } }
         do {
-            let host = try loopback ? "127.0.0.1" : PeerAddress.local()
+            let host = loopback ? "127.0.0.1" : try await PeerAddress.local()
+            guard lookupID == ticket else { return }
             let params = NWParameters.tcp
             params.requiredLocalEndpoint = .hostPort(host: .init(host), port: Self.port)
             let server = try NWListener(using: params)
@@ -99,7 +105,7 @@ actor PeerService {
                 Task { await self?.updateListener(server, state: state, host: host) }
             }
             server.start(queue: .global(qos: .utility))
-        } catch { problem = error.localizedDescription }
+        } catch { if lookupID == ticket { problem = error.localizedDescription } }
     }
 
     private func updateListener(_ server: NWListener, state: NWListener.State, host: String) {
@@ -290,7 +296,7 @@ actor PeerService {
 
     func tick() async {
         guard enabled else { return }
-        if listenWhenEnabled && listener == nil { configure(enabled: true, name: name) }
+        if listenWhenEnabled && listener == nil { await configure(enabled: true, name: name) }
         let revision = (try? store.peerRevision()) ?? lastRevision
         if lastRevision != revision { pendingSince = Date(); lastRevision = revision }
         if Date().timeIntervalSince(lastRun) >= 180 || pendingSince.map({ Date().timeIntervalSince($0) >= 1 }) == true {

@@ -356,6 +356,7 @@ impl Transport for Gh {
         let (owner, name) = repo.split_once('/').expect("validated repository name");
         let response: ClockResponse = self.graphql(&json!({
             "query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){
+                createdAt
                 lastEditedAt
                 title: timelineItems(last:1,itemTypes:[RENAMED_TITLE_EVENT]){nodes{... on RenamedTitleEvent{createdAt}}}
                 closed: timelineItems(last:1,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]){nodes{... on ClosedEvent{createdAt} ... on ReopenedEvent{createdAt}}}
@@ -364,17 +365,16 @@ impl Transport for Gh {
             }}}",
             "variables": {"owner": owner, "name": name, "number": issue.number}
         }), false)?;
-        let updated_at = &issue.updated_at;
         let issue =
             response.data.repository.and_then(|repo| repo.issue).ok_or_else(|| {
                 CoreError::invalid("The issue moved while its changes were being read. Run sync again.")
             })?;
-        let ClockIssue { last_edited_at, title, closed, labels, milestone } = issue;
+        let ClockIssue { created_at, last_edited_at, title, closed, labels, milestone } = issue;
         let event_time =
-            |timeline: Timeline| timestamp_ms(timeline.nodes.first().map_or(updated_at, |node| &node.created_at));
+            |timeline: Timeline| timestamp_ms(timeline.nodes.first().map_or(&created_at, |node| &node.created_at));
         Ok(Times {
             title: event_time(title)?,
-            notes: timestamp_ms(last_edited_at.as_deref().unwrap_or(updated_at))?,
+            notes: timestamp_ms(last_edited_at.as_deref().unwrap_or(&created_at))?,
             closed: event_time(closed)?,
             labels: event_time(labels)?,
             milestone: event_time(milestone)?,
@@ -471,6 +471,7 @@ struct ClockRepo {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClockIssue {
+    created_at: String,
     last_edited_at: Option<String>,
     title: Timeline,
     closed: Timeline,

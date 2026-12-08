@@ -16,7 +16,15 @@ nonisolated enum PeerAddress {
         return bytes[0] == 100 && (64...127).contains(bytes[1])
     }
 
-    static func local() throws -> String {
+    static func local() async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(with: Result { try findLocalAddress() })
+            }
+        }
+    }
+
+    private static func findLocalAddress() throws -> String {
         #if os(macOS)
         let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
         let candidates = path.split(separator: ":").filter { $0.hasPrefix("/") }.map { "\($0)/tailscale" } +
@@ -30,9 +38,21 @@ nonisolated enum PeerAddress {
         let output = Pipe()
         cli.standardOutput = output
         cli.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        cli.terminationHandler = { _ in finished.signal() }
         try cli.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        cli.waitUntilExit()
+        guard finished.wait(timeout: .now() + 3) == .success else {
+            if cli.isRunning { _ = kill(cli.processIdentifier, SIGKILL) }
+            _ = finished.wait(timeout: .now() + .milliseconds(200))
+            throw PeerFailure.message("Tailscale address lookup timed out. OpenBoard will retry.")
+        }
+        // One IPv4 address fits in 16 bytes. A subprocess inheriting stdout
+        // must not hold the reader open after the CLI has exited.
+        let reader = output.fileHandleForReading
+        guard fcntl(reader.fileDescriptor, F_SETFL, O_NONBLOCK) != -1,
+              let data = try? reader.read(upToCount: 64), data.count < 64 else {
+            throw PeerFailure.message("Tailscale did not return an IPv4 address.")
+        }
         let reported = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard cli.terminationStatus == 0, allowed(reported) else {
             throw PeerFailure.message("Connect to Tailscale so it can report this device’s tailnet IPv4 address.")

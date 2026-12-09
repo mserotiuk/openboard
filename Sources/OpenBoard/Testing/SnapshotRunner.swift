@@ -1,5 +1,5 @@
 #if TEST_TOOLS
-// Only in builds with test tools (./build.sh); shipped builds (--dmg) leave it out.
+// Included by ./build.sh --test-tools.
 import AppKit
 import OpenBoardCore
 
@@ -91,6 +91,7 @@ enum SnapshotRunner {
             } name: { "project-settings-\($0)" }
         }
 
+        await seedPeerSettings(model)
         let settingsItem = NSApp.mainMenu?.items.first?.submenu?.items.first { $0.keyEquivalent == "," }
         if let settingsItem, let action = settingsItem.action {
             NSApp.sendAction(action, to: settingsItem.target, from: settingsItem)
@@ -110,6 +111,29 @@ enum SnapshotRunner {
         }
         log("SNAPSHOT done \(output.path)")
         exit(0)
+    }
+
+    /// Pair two temporary stores through the test loopback listener. The screenshot
+    /// shows a real successful exchange without publishing a tailnet address or code.
+    private static func seedPeerSettings(_ model: AppModel) async {
+        do {
+            let server = try PeerService(path: model.storePath, test: true, loopback: true)
+            model.peerService = server
+            model.defaults.set("Example Mac", forKey: SettingKey.peerName)
+            model.defaults.set(true, forKey: SettingKey.peerEnabled)
+            await model.configurePeers()
+            for _ in 0..<100 {
+                if await server.status().address != nil { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let code = try await server.pairingCode()
+            let path = URL(filePath: model.storePath).deletingLastPathComponent().appending(path: "peer.sqlite").path
+            let client = try PeerService(path: path, test: true, loopback: true)
+            await client.configure(enabled: true, name: "Example iPhone", listen: false)
+            try await client.connect(host: "127.0.0.1", peer: nil, code: code)
+            await client.configure(enabled: false, name: "Example iPhone", listen: false)
+            model.peerStatus = await server.status()
+        } catch { log("PEER snapshot pairing failed: \(error.localizedDescription)") }
     }
 
     /// Add read-only fixture data without calling GitHub or using a real account.

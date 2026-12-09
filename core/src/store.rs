@@ -765,6 +765,13 @@ fn record_text(connection: &Connection, task_id: &str, field: &str, old: &str, n
     let now = db::now_millis();
     if let Some((seq, at, last_field, first_value)) = db::latest_change(connection, task_id)?
         && last_field == field
+        && connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_change h JOIN peer_cell c
+                ON c.tbl='task_change' AND c.k=json_array(h.event_id) AND c.f='alive'
+                JOIN peer_clock p ON p.device=c.writer WHERE h.seq=?1 AND c.seq>p.published)",
+            [seq],
+            |r| r.get::<_, bool>(0),
+        )?
         && now - at < TEXT_EDIT_WINDOW_MS
     {
         return if first_value == new {

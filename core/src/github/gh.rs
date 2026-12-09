@@ -12,6 +12,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Gh {
     path: Option<PathBuf>,
+    http: Option<Box<dyn GitHubHttp>>,
     catalog: BTreeMap<String, Catalog>,
 }
 
@@ -124,6 +125,10 @@ fn issue_body(notes: &str, marker: Option<&str>) -> String {
 }
 
 impl Gh {
+    pub(super) fn with_http(http: Box<dyn GitHubHttp>) -> Self {
+        Self { http: Some(http), ..Self::default() }
+    }
+
     fn call<T: DeserializeOwned>(
         &mut self,
         method: &str,
@@ -131,6 +136,14 @@ impl Gh {
         data: Option<&Value>,
         paginated: bool,
     ) -> Result<T, CoreError> {
+        if let Some(http) = &self.http {
+            let reply = http.request(method.into(), endpoint.into(), data.map(Value::to_string), paginated);
+            if !(200..300).contains(&reply.status) {
+                return Err(CoreError::invalid(format!("GitHub HTTP request failed (status {}).", reply.status)));
+            }
+            return serde_json::from_str(&reply.body)
+                .map_err(|e| CoreError::invalid(format!("Unexpected GitHub response: {e}")));
+        }
         let path = self.path.get_or_insert_with(resolve_gh);
         let mut command = Command::new(path);
         command
@@ -343,8 +356,8 @@ impl Transport for Gh {
         let (owner, name) = repo.split_once('/').expect("validated repository name");
         let response: ClockResponse = self.graphql(&json!({
             "query": "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){
-                lastEditedAt
                 createdAt
+                lastEditedAt
                 title: timelineItems(last:1,itemTypes:[RENAMED_TITLE_EVENT]){nodes{... on RenamedTitleEvent{createdAt}}}
                 closed: timelineItems(last:1,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]){nodes{... on ClosedEvent{createdAt} ... on ReopenedEvent{createdAt}}}
                 labels: timelineItems(last:1,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){nodes{... on LabeledEvent{createdAt} ... on UnlabeledEvent{createdAt}}}
@@ -356,7 +369,7 @@ impl Transport for Gh {
             response.data.repository.and_then(|repo| repo.issue).ok_or_else(|| {
                 CoreError::invalid("The issue moved while its changes were being read. Run sync again.")
             })?;
-        let ClockIssue { last_edited_at, created_at, title, closed, labels, milestone } = issue;
+        let ClockIssue { created_at, last_edited_at, title, closed, labels, milestone } = issue;
         let event_time =
             |timeline: Timeline| timestamp_ms(timeline.nodes.first().map_or(&created_at, |node| &node.created_at));
         Ok(Times {
@@ -366,6 +379,12 @@ impl Transport for Gh {
             labels: event_time(labels)?,
             milestone: event_time(milestone)?,
         })
+    }
+
+    fn prepare_create(&mut self, repo: &str, fields: &Fields) -> Result<(), CoreError> {
+        self.labels(repo, &fields.labels)?;
+        self.milestone(repo, fields.milestone.as_ref())?;
+        Ok(())
     }
 
     fn create(&mut self, repo: &str, marker: &str, fields: &Fields) -> Result<Issue, CoreError> {
@@ -452,8 +471,8 @@ struct ClockRepo {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClockIssue {
-    last_edited_at: Option<String>,
     created_at: String,
+    last_edited_at: Option<String>,
     title: Timeline,
     closed: Timeline,
     labels: Timeline,

@@ -1,5 +1,5 @@
 #if TEST_TOOLS
-// Only in builds with test tools (./build.sh); shipped builds (--dmg) leave it out.
+// Included by ./build.sh --test-tools.
 import AppKit
 
 /// Checks that a right-click anywhere in the sidebar opens a menu, after project switches, trackpad

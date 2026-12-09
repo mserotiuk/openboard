@@ -73,6 +73,11 @@ struct AppCommands: Commands {
                 }
                 .disabled(links.isEmpty || model.isSyncingGitHub)
             }
+            Button("Sync Devices Now") {
+                if let model { Task { await model.syncDevices() } }
+            }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(model?.defaults.bool(forKey: SettingKey.peerEnabled) != true)
             Button("Sync with GitHub") {
                 if let model { Task { await model.syncGitHub() } }
             }

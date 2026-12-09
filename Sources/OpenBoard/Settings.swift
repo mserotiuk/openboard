@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 
 enum SettingKey {
+    static let peerEnabled = "peerSyncEnabled"
+    static let peerName = "peerDeviceName"
     static let appearance = "appearance"
     static let accent = "accent"
     static let appIcon = "appIcon"

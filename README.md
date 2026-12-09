@@ -20,11 +20,14 @@ export them as JSON whenever you like.
 
 | The whole app | CPU when idle | Memory when idle | Accounts to make |
 | --- | --- | --- | --- |
-| 4.3 MiB | 0.03% | 46 MB | 0 |
+| 4.6 MiB | 0.07% | 47 MB | 0 |
 
-Measured on a MacBook Air (M2, 16 GB) with sample data and zero linked repos. The size includes the
+Measured on a MacBook Air (M2, 16 GB) with sample data, zero linked repos and device sync off. The size includes the
 agent command. CPU is the average over 30 seconds starting one minute after launch with the window
 open. Memory is the physical footprint at the end of that interval.
+
+To sync two devices over Tailscale, turn on **Settings › Sync** on the Mac and use the pairing code
+on the other device. See the [peer protocol and iPhone integration](docs/peer-sync.md).
 
 ## Features
 

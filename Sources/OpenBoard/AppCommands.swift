@@ -1,3 +1,4 @@
+import AppKit
 import OpenBoardCore
 import SwiftUI
 
@@ -38,9 +39,45 @@ struct AppCommands: Commands {
             Button("Edit Theme…") { withSpace { $0.editTheme(of: $1) } }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(!hasSpace)
-            Button("Project Settings…") { withSpace { $0.projectBeingEdited = $1 } }
+            Button("Project Settings…") {
+                withSpace { model, project in
+                    model.projectSettingsShowsGitHub = false
+                    model.projectBeingEdited = project
+                }
+            }
                 .keyboardShortcut(",", modifiers: [.command, .option])
                 .disabled(!hasSpace)
+            Button("GitHub Repositories…") {
+                withSpace { model, project in
+                    model.projectSettingsShowsGitHub = true
+                    model.projectBeingEdited = project
+                }
+            }
+            .keyboardShortcut("g", modifiers: [.command, .option])
+            .disabled(!hasSpace)
+            if let model, let project = model.spaceProject {
+                let links = model.githubRepos(in: project.id)
+                Menu("Set Default GitHub Repository") {
+                    ForEach(Array(links.enumerated()), id: \.element.repo) { index, repo in
+                        Button(repo.repo) { model.setDefaultGitHubRepo(repo.repo, in: project) }
+                            .keyboardShortcut(repoShortcut(index, modifiers: [.control, .option]))
+                            .disabled(repo.isDefault)
+                    }
+                }
+                .disabled(links.count < 2 || model.isSyncingGitHub)
+                Menu("Unlink GitHub Repository") {
+                    ForEach(Array(links.enumerated()), id: \.element.repo) { index, repo in
+                        Button(repo.repo) { model.unlinkGitHubRepo(repo.repo, from: project) }
+                            .keyboardShortcut(repoShortcut(index, modifiers: [.control, .option, .shift]))
+                    }
+                }
+                .disabled(links.isEmpty || model.isSyncingGitHub)
+            }
+            Button("Sync with GitHub") {
+                if let model { Task { await model.syncGitHub() } }
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .disabled(model == nil || model?.isSyncingGitHub == true)
             Divider()
             Button("New Module…") { withSpace { $0.newModule(in: $1) } }
                 .keyboardShortcut("m", modifiers: [.command, .control])
@@ -141,6 +178,26 @@ struct AppCommands: Commands {
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(selectedTask == nil || selectedTask?.status == .done)
             Divider()
+            Menu("GitHub Repository") {
+                if let model, let selectedTask {
+                    Button("Local Only") { model.setGitHubRepo(nil, for: selectedTask) }
+                        .keyboardShortcut("g", modifiers: [.command, .control])
+                        .disabled(model.githubDetails(of: selectedTask)?.repo == nil)
+                    ForEach(Array(model.githubRepos(in: selectedTask.projectId).enumerated()), id: \.element.repo) { index, repo in
+                        Button(repo.repo) { model.setGitHubRepo(repo.repo, for: selectedTask) }
+                            .keyboardShortcut(repoShortcut(index, modifiers: [.control, .shift]))
+                    }
+                }
+            }
+            .disabled(selectedTask == nil || model?.isSyncingGitHub == true)
+            Button("Open Issue in GitHub") {
+                if let model, let selectedTask, let url = model.issueURL(of: selectedTask) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .keyboardShortcut("o", modifiers: [.command, .shift])
+            .disabled(selectedTask.flatMap { model?.issueURL(of: $0) } == nil)
+            Divider()
             Button("Archive Task") {
                 if let model, let selectedTask { model.archiveTask(selectedTask) }
             }
@@ -150,6 +207,11 @@ struct AppCommands: Commands {
             }
             .disabled(selectedTask == nil)
         }
+    }
+
+    private func repoShortcut(_ index: Int, modifiers: EventModifiers) -> KeyboardShortcut? {
+        guard index < 9 else { return nil }
+        return KeyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: modifiers)
     }
 
     /// Runs `action` on the project the sidebar shows.

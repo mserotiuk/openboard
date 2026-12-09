@@ -29,6 +29,7 @@ enum SnapshotRunner {
         logLights(window, "at launch")
         var pages = [SnapshotPage(name: "home", destination: .home)]
         if let project = model.projects.first {
+            seedGitHubSnapshot(model: model, project: project)
             let destination = Destination.project(project.id)
             pages += [
                 SnapshotPage(name: "overview", destination: destination, tab: .overview),
@@ -109,6 +110,36 @@ enum SnapshotRunner {
         }
         log("SNAPSHOT done \(output.path)")
         exit(0)
+    }
+
+    /// Add read-only fixture data without calling GitHub or using a real account.
+    private static func seedGitHubSnapshot(model: AppModel, project: Project) {
+        do {
+            let tasks = try model.store.tasks(projectId: project.id)
+            guard let task = tasks.first(where: { $0.status == .doing }) else { return }
+            let source = try model.store.exportJson()
+            guard var file = try JSONSerialization.jsonObject(with: Data(source.utf8)) as? [String: Any] else { return }
+            let repo = "example/website"
+            file["github"] = [
+                "repos": [
+                    ["project_id": project.id, "repo": repo, "is_default": true, "last_sync_at": Int64(Date().addingTimeInterval(-3600).timeIntervalSince1970 * 1000)],
+                    ["project_id": project.id, "repo": "example/design-system", "is_default": false],
+                ],
+                "bindings": [[
+                    "task_id": task.id, "project_id": project.id, "repo": repo, "number": 42,
+                    "attempted": false, "missing": false,
+                    "snapshot": ["title": task.title, "notes": task.notes, "closed": false, "labels": [], "milestone": NSNull()],
+                    "comments": [["id": 1, "author": "example-reviewer", "body": "The copy is ready for review.",
+                                  "created_at": "2026-12-01T10:00:00Z", "url": "https://github.com/example/website/issues/42#issuecomment-1"]],
+                    "times": ["title": 0, "notes": 0, "closed": 0, "labels": 0, "milestone": 0],
+                ]],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: file)
+            _ = try model.store.importJson(json: String(decoding: data, as: UTF8.self), mode: .merge)
+            model.reload()
+        } catch {
+            log("GITHUB fixture failed: \(error)")
+        }
     }
 
     /// ⌘P opens the list of all projects; typing filters it and Return slides to the match. Logs

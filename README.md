@@ -15,15 +15,16 @@ A small, native project manager for one person, on your Mac, with room for your 
 
 <p align="center"><img src="site/shared/shots/readme-board.webp" alt="OpenBoard: a project's board in Kanban, with its modules and labels in the sidebar on a lavender theme." width="900"></p>
 
-No accounts, no cloud, no seats. Your data stays in one file on your Mac, and you can export it as
-JSON whenever you like.
+Local work needs no account or server. Your projects live in one file on your Mac, and you can
+export them as JSON whenever you like.
 
 | The whole app | CPU when idle | Memory when idle | Accounts to make |
 | --- | --- | --- | --- |
-| 3.6 MB | 0.03% | 45 MB | 0 |
+| 4.3 MiB | 0.03% | 46 MB | 0 |
 
-Measured on a MacBook Air (M1, 16 GB) with sample data: the installed app (agent command included),
-then CPU and memory a minute after launch with the window open.
+Measured on a MacBook Air (M2, 16 GB) with sample data and zero linked repos. The size includes the
+agent command. CPU is the average over 30 seconds starting one minute after launch with the window
+open. Memory is the physical footprint at the end of that interval.
 
 ## Features
 
@@ -45,6 +46,9 @@ then CPU and memory a minute after launch with the window open.
 - **Window**: ⌘S hides the sidebar and the window buttons with it, and it peeks in from the left
   edge; the sidebar resizes by its edge; the page sits in a frame on the theme (⌥⌘F). Liquid Glass
   on macOS 26, with glass or solid cards.
+- **GitHub Issues sync**: link several repos to a project, work offline, and sync changes both ways
+  through your existing `gh` login. Set a default repo for new work items and read issue comments in
+  the macOS task panel. Sync on launch, every five minutes, or with ⇧⌘G or `openboard sync`.
 - **Archive** work items: off the board and out of search, history kept, back in a click.
 - **Your data**: one SQLite file, export everything or one project as JSON (⇧⌘E, ⌥⌘E), import
   merged or replacing (⇧⌘I), and a daily JSON backup.

@@ -40,6 +40,8 @@ struct ProjectSettingsView: View {
                         .lineLimit(2...4)
                 }
 
+                GitHubRepoSettings(model: model, project: draft)
+
                 Section("Icon") {
                     IconPicker(icon: $draft.icon)
                         .padding(-12)
@@ -98,6 +100,92 @@ struct ProjectSettingsView: View {
         guard !newLabelName.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         model.createLabel(named: newLabelName, color: newLabelColor, in: draft)
         newLabelName = ""
+    }
+}
+
+private struct GitHubRepoSettings: View {
+    let model: AppModel
+    let project: Project
+    @ViewState private var repoName = ""
+    @ViewState private var linking = false
+    @ViewState private var linkError: String?
+    @FocusState private var focusesRepoName: Bool
+
+    var body: some View {
+        Section("GitHub Repositories") {
+            ForEach(model.githubRepos(in: project.id), id: \.repo) { repo in
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(repo.repo).fontWeight(.medium)
+                        if let synced = repo.lastSyncAt {
+                            LabeledContent("Last synced", value: TaskDetailView.timestamp(synced))
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Never synced").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let error = repo.lastError {
+                            Label(error, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    Spacer()
+                    if repo.isDefault {
+                        Text("Default").foregroundStyle(.secondary)
+                    }
+                    Menu {
+                        if !repo.isDefault {
+                            Button("Set as Default") { model.setDefaultGitHubRepo(repo.repo, in: project) }
+                        }
+                        Button("Unlink Repository", role: .destructive) {
+                            model.unlinkGitHubRepo(repo.repo, from: project)
+                        }
+                    } label: {
+                        Label("Actions for \(repo.repo)", systemImage: "ellipsis.circle")
+                            .labelStyle(.iconOnly)
+                            .foregroundStyle(Color(nsColor: .labelColor))
+                    }
+                    .glassMenu(circle: true)
+                    .fixedSize()
+                    .disabled(model.isSyncingGitHub || linking)
+                }
+            }
+            HStack {
+                TextField("Repository", text: $repoName, prompt: Text("owner/name"))
+                    .focused($focusesRepoName)
+                    .autocorrectionDisabled()
+                    .onSubmit(link)
+                    .disabled(linking)
+                if linking { ProgressView().controlSize(.small).accessibilityLabel("Checking repository") }
+                Button("Link", action: link)
+                    .disabled(linking || model.isSyncingGitHub || repoName.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            if let linkError {
+                Label(linkError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .task {
+            if model.projectSettingsShowsGitHub {
+                focusesRepoName = true
+                model.projectSettingsShowsGitHub = false
+            }
+        }
+    }
+
+    private func link() {
+        let requested = repoName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !requested.isEmpty, !linking, !model.isSyncingGitHub else { return }
+        linking = true
+        linkError = nil
+        Task {
+            linkError = await model.linkGitHubRepo(requested, to: project)
+            if linkError == nil { repoName = "" }
+            linking = false
+        }
     }
 }
 

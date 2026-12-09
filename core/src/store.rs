@@ -1,7 +1,8 @@
-use std::path::Path;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::db;
 use crate::error::CoreError;
@@ -19,6 +20,8 @@ pub const IN_MEMORY: &str = ":memory:";
 pub struct ProjectStore {
     connection: Mutex<Connection>,
     search_index: Mutex<SearchIndex>,
+    github_lock: Mutex<()>,
+    github_lock_path: Option<PathBuf>,
 }
 
 #[uniffi::export]
@@ -34,7 +37,19 @@ impl ProjectStore {
             Connection::open(&path)?
         };
         db::prepare(&connection)?;
-        Ok(Arc::new(Self { connection: Mutex::new(connection), search_index: Mutex::default() }))
+        let github_lock_path = if path == IN_MEMORY {
+            None
+        } else {
+            let mut lock_path = std::fs::canonicalize(&path)?.into_os_string();
+            lock_path.push(".github-sync.lock");
+            Some(lock_path.into())
+        };
+        Ok(Arc::new(Self {
+            connection: Mutex::new(connection),
+            search_index: Mutex::default(),
+            github_lock: Mutex::default(),
+            github_lock_path,
+        }))
     }
 
     pub fn projects(&self, include_archived: bool) -> Result<Vec<Project>, CoreError> {
@@ -190,27 +205,8 @@ impl ProjectStore {
     /// Replaces the task's labels. Every label must belong to the task's project.
     pub fn set_task_labels(&self, task_id: String, label_ids: Vec<String>) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let task = db::task(&connection, &task_id)?;
-        for label_id in &label_ids {
-            if db::label(&connection, label_id)?.project_id != task.project_id {
-                return Err(CoreError::invalid("A task can only use labels from its own project."));
-            }
-        }
-        let transaction = connection.transaction()?;
-        db::set_task_labels(&transaction, &task_id, &label_ids)?;
-        let updated = db::task(&transaction, &task_id)?;
-        let names = |ids: &[String]| -> Result<String, CoreError> {
-            let mut names = ids
-                .iter()
-                .map(|id| db::label(&transaction, id).map(|label| label.name))
-                .collect::<Result<Vec<_>, _>>()?;
-            names.sort();
-            Ok(names.join(", "))
-        };
-        let (before, after) = (names(&task.label_ids)?, names(&updated.label_ids)?);
-        if before != after {
-            record(&transaction, &task_id, "labels", &before, &after)?;
-        }
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = set_task_labels(&transaction, &task_id, &label_ids)?;
         transaction.commit()?;
         Ok(updated)
     }
@@ -388,35 +384,39 @@ impl ProjectStore {
     /// Saves title, notes, type, priority, due date, cycle, and module. Lanes change through `move_task`,
     /// labels through `set_task_labels`.
     pub fn update_task(&self, task: TaskItem) -> Result<TaskItem, CoreError> {
-        let title = required_text(&task.title, "Task title")?;
-        if let Some(due_date) = &task.due_date {
-            validate_date(due_date)?;
+        update_task_fields(&self.connection(), task)
+    }
+
+    /// Applies changes relative to the editor's starting values. Reads and updates the current
+    /// row in one transaction so changes made while the editor was open are preserved.
+    pub fn update_task_from(&self, original: TaskItem, task: TaskItem) -> Result<TaskItem, CoreError> {
+        if original.id != task.id {
+            return Err(CoreError::invalid("The edit must be for the original task."));
         }
-        let connection = self.connection();
-        let saved = db::task(&connection, &task.id)?;
-        if let Some(cycle_id) = &task.cycle_id
-            && db::cycle(&connection, cycle_id)?.project_id != saved.project_id
-        {
-            return Err(CoreError::invalid("A task can only join a cycle of its own project."));
-        }
-        if let Some(module_id) = &task.module_id
-            && db::module(&connection, module_id)?.project_id != saved.project_id
-        {
-            return Err(CoreError::invalid("A task can only join a module of its own project."));
-        }
-        let edited = TaskItem {
-            title,
-            notes: task.notes,
-            kind: task.kind,
-            priority: task.priority,
-            due_date: task.due_date,
-            cycle_id: task.cycle_id,
-            module_id: task.module_id,
-            ..saved.clone()
+        let mut connection = self.connection();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = db::task(&transaction, &task.id)?;
+        let mut updated = TaskItem {
+            title: edited_value(&current.title, &original.title, task.title),
+            notes: edited_value(&current.notes, &original.notes, task.notes),
+            kind: edited_value(&current.kind, &original.kind, task.kind),
+            priority: edited_value(&current.priority, &original.priority, task.priority),
+            due_date: edited_value(&current.due_date, &original.due_date, task.due_date),
+            cycle_id: edited_value(&current.cycle_id, &original.cycle_id, task.cycle_id),
+            module_id: edited_value(&current.module_id, &original.module_id, task.module_id),
+            ..current.clone()
         };
-        db::upsert_task(&connection, &edited)?;
-        record_edits(&connection, &saved, &edited)?;
-        Ok(edited)
+        if updated != current {
+            updated = update_task_fields(&transaction, updated)?;
+        }
+        if original.label_ids != task.label_ids && updated.label_ids != task.label_ids {
+            updated = set_task_labels(&transaction, &updated.id, &task.label_ids)?;
+        }
+        if original.lane_id != task.lane_id && updated.lane_id != task.lane_id {
+            updated = move_task(&transaction, &updated.id, &task.lane_id, 0)?;
+        }
+        transaction.commit()?;
+        Ok(updated)
     }
 
     pub fn search(&self, query: String, limit: u32) -> Result<SearchResults, CoreError> {
@@ -655,14 +655,90 @@ impl ProjectStore {
     }
 
     pub fn import_json(&self, json: String, mode: ImportMode) -> Result<ImportSummary, CoreError> {
+        let _sync = self.github_lock()?;
         transfer::import(&mut self.connection(), &json, mode)
     }
 }
 
 impl ProjectStore {
-    fn connection(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn github_lock(&self) -> Result<(MutexGuard<'_, ()>, Option<File>), CoreError> {
+        let busy = || CoreError::invalid("GitHub sync is already running for this store.");
+        let guard = self.github_lock.try_lock().map_err(|_| busy())?;
+        let file = self
+            .github_lock_path
+            .as_ref()
+            .map(|path| {
+                let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+                match file.try_lock() {
+                    Ok(()) => Ok(file),
+                    Err(TryLockError::WouldBlock) => Err(busy()),
+                    Err(TryLockError::Error(error)) => Err(error.into()),
+                }
+            })
+            .transpose()?;
+        Ok((guard, file))
+    }
+
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+fn edited_value<T: Clone + PartialEq>(current: &T, original: &T, edited: T) -> T {
+    if &edited == original { current.clone() } else { edited }
+}
+
+fn update_task_fields(connection: &Connection, task: TaskItem) -> Result<TaskItem, CoreError> {
+    let title = required_text(&task.title, "Task title")?;
+    if let Some(due_date) = &task.due_date {
+        validate_date(due_date)?;
+    }
+    let saved = db::task(connection, &task.id)?;
+    if let Some(cycle_id) = &task.cycle_id
+        && db::cycle(connection, cycle_id)?.project_id != saved.project_id
+    {
+        return Err(CoreError::invalid("A task can only join a cycle of its own project."));
+    }
+    if let Some(module_id) = &task.module_id
+        && db::module(connection, module_id)?.project_id != saved.project_id
+    {
+        return Err(CoreError::invalid("A task can only join a module of its own project."));
+    }
+    let edited = TaskItem {
+        title,
+        notes: task.notes,
+        kind: task.kind,
+        priority: task.priority,
+        due_date: task.due_date,
+        cycle_id: task.cycle_id,
+        module_id: task.module_id,
+        ..saved.clone()
+    };
+    db::upsert_task(connection, &edited)?;
+    record_edits(connection, &saved, &edited)?;
+    Ok(edited)
+}
+
+fn set_task_labels(connection: &Connection, task_id: &str, label_ids: &[String]) -> Result<TaskItem, CoreError> {
+    let task = db::task(connection, task_id)?;
+    for label_id in label_ids {
+        if db::label(connection, label_id)?.project_id != task.project_id {
+            return Err(CoreError::invalid("A task can only use labels from its own project."));
+        }
+    }
+    db::set_task_labels(connection, task_id, label_ids)?;
+    let updated = db::task(connection, task_id)?;
+    let names = |ids: &[String]| -> Result<String, CoreError> {
+        let mut names =
+            ids.iter().map(|id| db::label(connection, id).map(|label| label.name)).collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        Ok(names.join(", "))
+    };
+    let (before, after) = (names(&task.label_ids)?, names(&updated.label_ids)?);
+    if before != after {
+        record(connection, task_id, "labels", &before, &after)?;
+    }
+    Ok(updated)
 }
 
 fn record(connection: &Connection, task_id: &str, field: &str, old: &str, new: &str) -> Result<(), CoreError> {

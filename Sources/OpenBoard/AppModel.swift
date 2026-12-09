@@ -49,8 +49,9 @@ struct TaskDraft: Identifiable {
     var labelIDs: Set<String> = []
     var dueDate: String?
     var moduleID: String?
-    /// The work item being edited; `nil` for a new one.
-    var editingTaskID: String?
+    /// The work item when the editor opened; `nil` for a new one.
+    var originalTask: TaskItem?
+    var editingTaskID: String? { originalTask?.id }
 }
 
 extension TaskDraft {
@@ -58,7 +59,7 @@ extension TaskDraft {
         self.init(
             projectID: task.projectId, laneID: task.laneId, title: task.title, notes: task.notes, kind: task.kind,
             priority: task.priority, labelIDs: Set(task.labelIds), dueDate: task.dueDate, moduleID: task.moduleId,
-            editingTaskID: task.id
+            originalTask: task
         )
     }
 }
@@ -181,6 +182,9 @@ final class AppModel {
         didSet { if isCreatingModule { opened(.newModule) } }
     }
     var errorMessage: String?
+    var isSyncingGitHub = false
+    var githubRevision = 0
+    var projectSettingsShowsGitHub = false
 
     init(store: ProjectStore, storePath: String, defaults: UserDefaults) {
         self.store = store
@@ -348,6 +352,7 @@ final class AppModel {
     }
 
     func reload() {
+        githubRevision += 1
         projects = attempt { try store.projects(includeArchived: false) } ?? []
         reloadPins()
         if case .project(let id) = destination, !projects.contains(where: { $0.id == id }) {

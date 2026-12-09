@@ -41,7 +41,18 @@ pub fn run(mut args: Vec<String>) -> i32 {
         Command::Tool(tool, arguments) => match agent::call(&store, tool, &arguments) {
             Ok(value) => {
                 println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
-                0
+                if tool == "sync_github" {
+                    let mut failed = false;
+                    for repo in value.as_array().into_iter().flatten() {
+                        if let Some(error) = repo["error"].as_str() {
+                            eprintln!("openboard: {}: {error}", repo["repo"].as_str().unwrap_or("GitHub"));
+                            failed = true;
+                        }
+                    }
+                    i32::from(failed)
+                } else {
+                    0
+                }
             }
             Err(error) => fail(&error.to_string()),
         },

@@ -12,6 +12,7 @@ struct OpenBoardApp: App {
                 switch launch {
                 case .ready(let model):
                     ContentView(model: model)
+                        .task { await model.watchGitHub() }
                         .runsTestTools(model)
                 case .failed(let message):
                     ContentUnavailableView(
